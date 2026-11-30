@@ -90,13 +90,15 @@ CREATE TABLE mirror.source_columns (
   collation_oid oid NOT NULL,
   type_name text NOT NULL,
   description text,
+  source_column_name text,
   PRIMARY KEY (registry_row_id, structure_version, column_name),
   UNIQUE (registry_row_id, structure_version, ordinal)
 );
 COMMENT ON TABLE mirror.source_columns IS 'Immutable distinct source-column definition sets per registration, including original order/type/comments. Imports reuse an equal structure_version, including older sets; only new structures add rows. Absent historical columns are distinct from supplied NULLs.';
+COMMENT ON COLUMN mirror.source_columns.source_column_name IS 'Original adapter field name captured with this structure version, including native foreign-column mappings. NULL for historical unknowns, unmapped views and generated OGR integer FID. Exposed PostgreSQL name remains column_name; never infer/backfill old mappings from the current adapter.';
 
 -- Only history closure and registry operational summaries may alter accepted state.
-CREATE FUNCTION mirror.protect_metadata() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog SET extra_float_digits=3 AS $$
+CREATE OR REPLACE FUNCTION mirror.protect_metadata() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog SET extra_float_digits=3 AS $$
 DECLARE compared_new mirror.registry%ROWTYPE;
 BEGIN
   IF TG_OP='TRUNCATE' THEN RAISE EXCEPTION 'Metadata cannot be truncated.'; END IF;
@@ -130,9 +132,9 @@ BEGIN
           OR lower(NEW.file_txn) IS DISTINCT FROM lower(OLD.file_txn))) THEN
       RAISE EXCEPTION 'Accepted file references are immutable except for system-time closure and retirement.';
     END IF;
-  ELSIF TG_OP = 'UPDATE' AND (NEW.source_name,NEW.layer_name,NEW.storage_mode) IS DISTINCT FROM
-    (OLD.source_name,OLD.layer_name,OLD.storage_mode) THEN
-    RAISE EXCEPTION 'Registry identities cannot be repurposed.';
+  ELSIF TG_OP = 'UPDATE' AND (NEW.source_name,NEW.layer_name,NEW.storage_mode,NEW.table_base) IS DISTINCT FROM
+    (OLD.source_name,OLD.layer_name,OLD.storage_mode,OLD.table_base) THEN
+    RAISE EXCEPTION 'Registry identities and physical table bases cannot be repurposed.';
   END IF;
   IF TG_TABLE_NAME='registry' AND TG_OP='UPDATE' THEN
     IF OLD.storage_mode='rows' AND (OLD.stable_key IS DISTINCT FROM NEW.stable_key OR OLD.coverage IS DISTINCT FROM NEW.coverage)
@@ -150,7 +152,7 @@ CREATE TRIGGER protect_import_truncate BEFORE TRUNCATE ON mirror.import EXECUTE 
 CREATE TRIGGER protect_source_columns_truncate BEFORE TRUNCATE ON mirror.source_columns EXECUTE FUNCTION mirror.protect_metadata();
 CREATE TRIGGER protect_registry_truncate BEFORE TRUNCATE ON mirror.registry EXECUTE FUNCTION mirror.protect_metadata();
 CREATE TRIGGER protect_registry BEFORE INSERT OR UPDATE OR DELETE ON mirror.registry FOR EACH ROW EXECUTE FUNCTION mirror.protect_metadata();
-COMMENT ON FUNCTION mirror.protect_metadata() IS 'Integrity trigger for metadata writes by DBAs: rejects edits/deletion of accepted imports and schema definitions, and rewrites of accepted file state, comparing native row output without GeoJSON conversion of extent. Returns allowed NEW/OLD row. Example firing the trigger: UPDATE mirror.import SET data_revision_at = now() WHERE status = ''accepted''; -- rejected.';
+COMMENT ON FUNCTION mirror.protect_metadata() IS 'Integrity trigger for metadata writes by DBAs: rejects edits/deletion of accepted imports and schema definitions, registered physical-base changes and rewrites of accepted file state, comparing native row output without GeoJSON conversion of extent. Returns allowed NEW/OLD row. Example firing the trigger: UPDATE mirror.import SET data_revision_at = now() WHERE status = ''accepted''; -- rejected.';
 
 -- Shared extent calculation for local registration and accepted data, never a WFS scan at registration.
 CREATE OR REPLACE FUNCTION mirror.layer_extent(layer_table regclass)
@@ -195,19 +197,144 @@ COMMENT ON FUNCTION mirror.layer_extent(regclass) IS
   'DBA invoker-security helper for file registration and publication. Scans geometry columns and raster tile hulls, transforms known coordinates to EPSG:4326 and returns their bounding geometry without writing data. Returns NULL for empty/nonspatial relations or any nonempty geometry with unknown SRID; other transform errors propagate. Raster bounds include NoData cells. Requires SELECT on the relation. Example: SELECT mirror.layer_extent(''mirror.buildings_stored''::regclass);';
 
 -- One naming rule shared by registration and file staging.
-CREATE FUNCTION mirror.object_base(source_name text, layer_name text DEFAULT NULL)
+CREATE FUNCTION mirror.identifier_name(original_name text, byte_limit integer)
 RETURNS text LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
-DECLARE base_name text;
+DECLARE normalized text; shortened text;
 BEGIN
-  base_name := trim(both '_' FROM regexp_replace(lower(concat_ws('_',source_name,layer_name)),
-    '[^a-z0-9_]+','_','g'));
-  IF source_name IS NULL OR btrim(source_name)='' OR base_name='' OR octet_length(base_name)>48 THEN
-    RAISE EXCEPTION 'Supply a readable source/layer name producing a base of 1 to 48 bytes; got %.',base_name;
+  IF byte_limit IS NULL OR byte_limit<1 OR byte_limit>63 OR original_name IS NULL THEN
+    RAISE EXCEPTION 'Supply an identifier and a byte budget between 1 and 63.';
   END IF;
-  RETURN base_name;
+  normalized:=trim(both '_' FROM regexp_replace(lower(original_name),'[^a-z0-9_]+','_','g'));
+  IF normalized='' THEN RAISE EXCEPTION 'Identifier has no readable ASCII words; supply an explicit physical alias.'; END IF;
+  IF octet_length(normalized)<=byte_limit THEN RETURN normalized; END IF;
+  shortened:=left(normalized,byte_limit);
+  IF substr(normalized,byte_limit+1,1)<>'_' AND right(shortened,1)<>'_' THEN
+    shortened:=regexp_replace(shortened,'_?[^_]*$','');
+  END IF;
+  shortened:=rtrim(shortened,'_');
+  IF shortened='' THEN RAISE EXCEPTION 'Identifier contains an overlong word; supply a shorter physical alias.'; END IF;
+  RETURN shortened;
 END;
 $$;
-COMMENT ON FUNCTION mirror.object_base(text,text) IS 'Internal pure naming helper for registration and native-file staging. Normalizes source/layer words to a readable base without hashes or truncation; rejects empty/overlength bases, leaving collisions to registry/catalog uniqueness. Writes nothing and returns text. Use shorter, distinct source names for ambiguous/long names. Example: SELECT mirror.object_base(''berlin_alkis'',''alkis:land'');';
+COMMENT ON FUNCTION mirror.identifier_name(text,integer) IS 'Internal immutable naming primitive used by object_base, registration and history DDL. Normalizes generated names to lowercase ASCII words and shortens at word boundaries within an explicit byte budget; never adds hashes or counters and does not allocate names. Returns text or rejects an empty/unsplittable name. Example: SELECT mirror.identifier_name(''roads geometry'',48);';
+
+CREATE FUNCTION mirror.register_foreign_layer(
+  source_name text, layer_name text, foreign_table regclass,
+  source_type text, source_url text, table_base text DEFAULT NULL,
+  import_scope text DEFAULT 'layer', title text DEFAULT NULL,
+  description text DEFAULT NULL, fees text DEFAULT NULL,
+  access_constraints text[] DEFAULT NULL, source_revision_at timestamptz DEFAULT NULL,
+  extent public.geometry DEFAULT NULL)
+RETURNS regclass LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+  adapter record; attribute record; original_field text; alias_name text;
+  selected_base text; planned_names text[]; other_names text[];
+  registration record; collision text; column_mapping text;
+BEGIN
+  IF source_name IS NULL OR btrim(source_name)='' OR layer_name IS NULL OR btrim(layer_name)='' THEN
+    RAISE EXCEPTION 'Supply nonblank source and original layer identities.';
+  END IF;
+  IF source_type IS NULL OR source_type NOT IN ('wfs','file') OR source_url IS NULL OR btrim(source_url)=''
+    OR import_scope IS NULL OR import_scope NOT IN ('source','layer') THEN
+    RAISE EXCEPTION 'Supply source_type wfs/file, a source URL/path and source/layer import_scope.';
+  END IF;
+  IF source_type='file' AND (source_url NOT LIKE '/source-files/%'
+    OR source_url ~ '(^|/)(\.|\.\.)(/|$)' OR strpos(source_url,chr(92))>0
+    OR source_url LIKE '%//%' OR right(source_url,1)='/') THEN
+    RAISE EXCEPTION 'File adapters require a path below /source-files without dot segments.';
+  END IF;
+  SELECT c.oid,c.relname,n.nspname,s.srvname,s.srvoptions,f.ftoptions,w.fdwname
+    INTO adapter FROM pg_foreign_table f JOIN pg_class c ON c.oid=f.ftrelid
+    JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_foreign_server s ON s.oid=f.ftserver
+    JOIN pg_foreign_data_wrapper w ON w.oid=s.srvfdw WHERE f.ftrelid=foreign_table;
+  IF NOT FOUND OR adapter.fdwname<>'ogr_fdw' OR adapter.srvname<>source_name
+    OR NOT coalesce(adapter.srvoptions @> ARRAY['updateable=false'],false)
+    OR EXISTS(SELECT FROM pg_options_to_table(adapter.ftoptions) WHERE option_name='updateable' AND option_value<>'false') THEN
+    RAISE EXCEPTION 'Prepared adapter must be an ogr_fdw foreign table on the named read-only source server.';
+  END IF;
+  IF NOT EXISTS(SELECT FROM pg_options_to_table(adapter.ftoptions) WHERE option_name='layer' AND option_value=layer_name)
+    OR NOT EXISTS(SELECT FROM pg_options_to_table(adapter.srvoptions)
+      WHERE option_name='datasource' AND option_value=CASE WHEN source_type='wfs' THEN 'WFS:'||source_url ELSE source_url END) THEN
+    RAISE EXCEPTION 'Adapter original layer or datasource does not match the supplied identity.';
+  END IF;
+  IF source_type='wfs' AND source_url !~ '^https?://[^[:space:]]+$' THEN
+    RAISE EXCEPTION 'WFS adapters require an HTTP(S) source URL.';
+  END IF;
+  selected_base:=coalesce(table_base,mirror.object_base(source_name,layer_name));
+  IF selected_base IS NULL OR selected_base !~ '^[a-z0-9][a-z0-9_]*$' OR octet_length(selected_base)>48 THEN
+    RAISE EXCEPTION 'Physical table_base must be a readable lowercase ASCII name of 1 to 48 bytes.';
+  END IF;
+  PERFORM mirror.identifier_name(selected_base,37); -- Longest fixed history suffix needs this prefix budget.
+  planned_names:=ARRAY[selected_base,selected_base||'_source',selected_base||'_staging',selected_base||'_stored'];
+  -- Serialize the small finalization step, after remote discovery/metadata reads.
+  LOCK TABLE mirror.registry IN SHARE ROW EXCLUSIVE MODE;
+  IF EXISTS(SELECT FROM mirror.registry r WHERE r.source_name=register_foreign_layer.source_name AND r.layer_name=register_foreign_layer.layer_name) THEN
+    RAISE EXCEPTION 'Source/layer identity is already registered; retire rather than repurpose it.';
+  END IF;
+  IF EXISTS(SELECT FROM mirror.registry r WHERE r.storage_mode='rows'
+      AND to_regclass(format('mirror.%I',r.table_base||'_source'))=foreign_table) THEN
+    RAISE EXCEPTION 'Adapter already belongs to an existing registration.';
+  END IF;
+  FOR registration IN SELECT r.table_base FROM mirror.registry r WHERE r.table_base IS NOT NULL LOOP
+    other_names:=ARRAY[registration.table_base,registration.table_base||'_source',registration.table_base||'_staging',registration.table_base||'_stored'];
+    IF planned_names && other_names THEN
+      RAISE EXCEPTION 'Physical object family % overlaps registered family %. Supply a distinct table_base or prepared-adapter name.',selected_base,registration.table_base USING ERRCODE='42P07';
+    END IF;
+  END LOOP;
+  SELECT c.relname INTO collision FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+    WHERE n.nspname='mirror' AND c.relname=ANY(planned_names)
+      AND NOT(c.oid=foreign_table AND c.relname=selected_base||'_source') LIMIT 1;
+  IF collision IS NOT NULL THEN RAISE EXCEPTION 'Physical object % already exists; supply a distinct table_base.',collision USING ERRCODE='42P07'; END IF;
+  IF (SELECT count(*) FROM pg_attribute WHERE attrelid=foreign_table AND attnum>0 AND NOT attisdropped
+        AND lower(attname)='fid' AND atttypid IN ('int4'::regtype,'int8'::regtype))>1 THEN
+    RAISE EXCEPTION 'OGR permits only one integer technical fid column; explicitly map source attributes to different local names.';
+  END IF;
+  FOR attribute IN SELECT * FROM pg_attribute WHERE attrelid=foreign_table AND attnum>0 AND NOT attisdropped ORDER BY attnum LOOP
+    SELECT option_value INTO column_mapping FROM pg_options_to_table(attribute.attfdwoptions) WHERE option_name='column_name';
+    -- UTF-8 truncation at 63 bytes can leave a 60-63-byte prefix. An explicit
+    -- native mapping is required here rather than guessing the original field name.
+    IF octet_length(attribute.attname)>=60 AND column_mapping IS NULL THEN
+      RAISE EXCEPTION 'Column % is near the identifier byte limit. Prepare a short alias with an explicit full column_name mapping.',attribute.attname;
+    END IF;
+    IF lower(attribute.attname)='fid' AND attribute.atttypid IN ('int4'::regtype,'int8'::regtype) AND column_mapping IS NOT NULL THEN
+      RAISE EXCEPTION 'Integer fid is reserved by ogr_fdw; map the source attribute to source_fid or another explicit name.';
+    END IF;
+    IF attribute.attname IN ('row_id','utt_key','utt_txn','import_id') THEN
+      original_field:=coalesce(column_mapping,attribute.attname);
+      alias_name:='source_'||attribute.attname;
+      IF EXISTS(SELECT FROM pg_attribute WHERE attrelid=foreign_table AND attname=alias_name AND NOT attisdropped) THEN
+        RAISE EXCEPTION 'Reserved column % needs alias %, which already exists. Prepare an explicit unique column mapping.',attribute.attname,alias_name;
+      END IF;
+      IF column_mapping IS NULL THEN
+        EXECUTE format('ALTER FOREIGN TABLE %s ALTER COLUMN %I OPTIONS (ADD column_name %L)',foreign_table,attribute.attname,original_field);
+      END IF;
+      EXECUTE format('ALTER FOREIGN TABLE %s RENAME COLUMN %I TO %I',foreign_table,attribute.attname,alias_name);
+    END IF;
+  END LOOP;
+  IF adapter.relname<>selected_base||'_source' THEN
+    EXECUTE format('ALTER FOREIGN TABLE %s RENAME TO %I',foreign_table,selected_base||'_source');
+  END IF;
+  IF adapter.nspname<>'mirror' THEN EXECUTE format('ALTER FOREIGN TABLE %s SET SCHEMA mirror',foreign_table); END IF;
+  INSERT INTO mirror.registry(source_name,layer_name,source_type,source_url,import_scope,table_base,title,description,fees,access_constraints,source_revision_at,extent)
+    VALUES(source_name,layer_name,source_type,source_url,import_scope,selected_base,title,description,fees,access_constraints,source_revision_at,extent);
+  RETURN foreign_table;
+END;
+$$;
+COMMENT ON FUNCTION mirror.register_foreign_layer(text,text,regclass,text,text,text,text,text,text,text,text[],timestamptz,public.geometry) IS 'Administrator invoker-security registration finalizer shared by WFS/file discovery and prepared OGR adapters. Validates exact datasource/layer and read-only server, reserves a unique four-relation family, explicitly aliases reserved history columns through native column_name options, moves/renames the adapter into mirror and inserts one registry row. Returns adapter regclass; all changes follow the caller transaction. Does not fetch WFS metadata: use register_wfs_source with prepared_tables to retain advertised metadata automatically. Optional metadata parameters preserve supplied wording; unknowns stay NULL. Example: SELECT mirror.register_foreign_layer(''local_roads'',''roads'',''scratch.roads_source''::regclass,''file'',''/source-files/roads.gpkg'',''local_roads'');';
+
+CREATE OR REPLACE FUNCTION mirror.object_base(source_name text, layer_name text DEFAULT NULL)
+RETURNS text LANGUAGE plpgsql IMMUTABLE SET search_path=pg_catalog AS $$
+DECLARE candidate text; local_layer text;
+BEGIN
+  IF source_name IS NULL OR btrim(source_name)='' THEN RAISE EXCEPTION 'Supply a nonblank source name.'; END IF;
+  candidate:=trim(both '_' FROM regexp_replace(lower(concat_ws('_',source_name,layer_name)),'[^a-z0-9_]+','_','g'));
+  IF octet_length(candidate)<=48 AND candidate<>'' THEN RETURN candidate; END IF;
+  local_layer:=regexp_replace(layer_name,'^[^:]+:','');
+  candidate:=concat_ws('_',source_name,local_layer);
+  RETURN mirror.identifier_name(candidate,48);
+END;
+$$;
+COMMENT ON FUNCTION mirror.object_base(text,text) IS 'Internal immutable physical-base selector for registration and native-file staging. Preserves a fitting legacy candidate; otherwise removes a layer namespace from the physical candidate and shortens at word boundaries to 48 bytes. Original registry identities remain unchanged. Registration validates collisions and permits explicit aliases; no hashes or numbered allocation. Returns text. Example: SELECT mirror.object_base(''waerme'',''waermeplanung:cb_abwaerme_ubahn'');';
 
 -- Read each distinct metadata URL once; multiple layers often share one dataset.
 CREATE OR REPLACE FUNCTION mirror.wfs_revision_dates(
@@ -280,7 +407,7 @@ COMMENT ON FUNCTION mirror.wfs_revision_dates(text, xml) IS
 -- Define all WFS layers as foreign tables. No local feature data is copied.
 CREATE OR REPLACE FUNCTION mirror.register_wfs_source(
   p_server_name text,
-  p_wfs_url text
+  p_wfs_url text, prepared_tables regclass[]
 )
 RETURNS SETOF regclass
 LANGUAGE plpgsql
@@ -296,7 +423,7 @@ DECLARE
   v_fees text;
   v_access_constraints text[];
   discovery_schema text := 'discovery_' || mirror.object_base(p_server_name);
-  discovered record;
+  discovered record; prepared record; prepared_layers text[]:='{}'; import_names text; expected_layers integer;
 BEGIN
   IF p_server_name IS NULL OR btrim(p_server_name) = ''
      OR octet_length(p_server_name) > 63 THEN
@@ -364,29 +491,57 @@ BEGIN
   ) AS terms;
 
   SELECT oid INTO v_server FROM pg_foreign_server WHERE srvname=p_server_name;
-  -- GDAL/OGR discovers the columns and geometry type; we do not infer them ourselves.
-  EXECUTE format('CREATE SCHEMA %I', discovery_schema);
-  EXECUTE format(
-    'IMPORT FOREIGN SCHEMA ogr_all FROM SERVER %I INTO %I
-     OPTIONS (launder_table_names %L, launder_column_names %L)',
-    p_server_name, discovery_schema, 'false', 'false'
-  );
+  IF prepared_tables IS NULL OR array_ndims(prepared_tables)>1
+    OR EXISTS(SELECT FROM unnest(prepared_tables) t GROUP BY t HAVING t IS NULL OR count(*)>1) THEN
+    RAISE EXCEPTION 'prepared_tables must be a one-dimensional array of distinct non-NULL foreign tables.';
+  END IF;
+  FOR prepared IN
+    SELECT t.adapter,f.ftserver,o.option_value AS original_name
+    FROM unnest(prepared_tables) t(adapter)
+    LEFT JOIN pg_foreign_table f ON f.ftrelid=t.adapter
+    LEFT JOIN LATERAL (SELECT option_value FROM pg_options_to_table(f.ftoptions) WHERE option_name='layer') o ON true
+  LOOP
+    IF prepared.ftserver IS DISTINCT FROM v_server OR prepared.original_name IS NULL
+      OR prepared.original_name=ANY(prepared_layers)
+      OR NOT EXISTS(SELECT FROM XMLTABLE('/*/*[local-name()="FeatureTypeList"]/*[local-name()="FeatureType"]'
+          PASSING v_capabilities COLUMNS layer_name text PATH '*[local-name()="Name"]') m
+        WHERE m.layer_name=prepared.original_name) THEN
+      RAISE EXCEPTION 'Prepared adapter must bind a distinct advertised layer on server %.',p_server_name;
+    END IF;
+    prepared_layers:=array_append(prepared_layers,prepared.original_name);
+  END LOOP;
+  IF EXISTS(SELECT FROM XMLTABLE('/*/*[local-name()="FeatureTypeList"]/*[local-name()="FeatureType"]'
+      PASSING v_capabilities COLUMNS layer_name text PATH '*[local-name()="Name"]') m
+      WHERE NOT(m.layer_name=ANY(prepared_layers)) AND octet_length(m.layer_name)>63) THEN
+    RAISE EXCEPTION 'A raw OGR layer name exceeds PostgreSQL identifier length. Supply a prepared adapter with a short name and the full layer option.';
+  END IF;
+  SELECT count(*),string_agg(format('%I',m.layer_name),',' ORDER BY m.layer_name)
+      FILTER (WHERE NOT(m.layer_name=ANY(prepared_layers))) INTO expected_layers,import_names
+    FROM XMLTABLE('/*/*[local-name()="FeatureTypeList"]/*[local-name()="FeatureType"]'
+      PASSING v_capabilities COLUMNS layer_name text PATH '*[local-name()="Name"]') m;
+  IF expected_layers=0 THEN RAISE EXCEPTION 'WFS advertises no layers.'; END IF;
+  EXECUTE format('CREATE SCHEMA %I',discovery_schema);
+  -- GDAL still discovers ordinary layers. Prepared exceptions never reach its DDL generator.
+  IF cardinality(prepared_tables)=0 THEN
+    EXECUTE format('IMPORT FOREIGN SCHEMA ogr_all FROM SERVER %I INTO %I OPTIONS (launder_table_names %L,launder_column_names %L)',
+      p_server_name,discovery_schema,'false','false');
+  ELSIF import_names IS NOT NULL THEN
+    EXECUTE format('IMPORT FOREIGN SCHEMA ogr_all LIMIT TO (%s) FROM SERVER %I INTO %I OPTIONS (launder_table_names %L,launder_column_names %L)',
+      import_names,p_server_name,discovery_schema,'false','false');
+  END IF;
 
   -- The foreign-table catalog retains the original OGR layer name. Register all
   -- layers atomically with discovery and the original published metadata.
+  FOR discovered IN
   WITH revisions AS MATERIALIZED (
-    SELECT * FROM mirror.wfs_revision_dates(p_wfs_url, v_capabilities)
+    SELECT * FROM mirror.wfs_revision_dates(p_wfs_url,v_capabilities)
   )
-  INSERT INTO mirror.registry (
-    source_name, layer_name, source_type, source_url, import_scope, table_base,
-    title, description, fees, access_constraints, source_revision_at, extent
-  )
-  SELECT p_server_name, layer.option_value, 'wfs', p_wfs_url, 'source', mirror.object_base(p_server_name,layer.option_value),
-         metadata.title, metadata.description, v_fees, v_access_constraints, revisions.source_revision_at,
-         CASE WHEN bbox.xmin <= bbox.xmax AND bbox.ymin <= bbox.ymax
-           AND bbox.xmin >= -180 AND bbox.xmax <= 180
-           AND bbox.ymin >= -90 AND bbox.ymax <= 90
-         THEN public.ST_MakeEnvelope(bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax, 4326) END
+  SELECT c.oid AS adapter,c.relname,c.oid=ANY(prepared_tables) AS is_prepared,
+      layer.option_value AS original_name,metadata.title,metadata.description,
+      revisions.source_revision_at,
+      CASE WHEN bbox.xmin<=bbox.xmax AND bbox.ymin<=bbox.ymax
+        AND bbox.xmin>=-180 AND bbox.xmax<=180 AND bbox.ymin>=-90 AND bbox.ymax<=90
+        THEN public.ST_MakeEnvelope(bbox.xmin,bbox.ymin,bbox.xmax,bbox.ymax,4326) END AS extent
   FROM pg_foreign_table f
   JOIN pg_class c ON c.oid = f.ftrelid
   JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -417,30 +572,29 @@ BEGIN
            COALESCE(corners.hi[1]::double precision, metadata.maxx) AS xmax,
            COALESCE(corners.hi[2]::double precision, metadata.maxy) AS ymax
   ) bbox
-  WHERE s.srvname = p_server_name AND n.nspname = discovery_schema
-    AND layer.option_name = 'layer';
-
-  FOR discovered IN
-    SELECT c.relname, r.table_base FROM pg_foreign_table f
-    JOIN pg_class c ON c.oid = f.ftrelid
-    JOIN pg_namespace n ON n.oid = c.relnamespace
-    CROSS JOIN LATERAL pg_options_to_table(f.ftoptions) o
-    JOIN mirror.registry r ON r.source_name = p_server_name AND r.layer_name = o.option_value
-    WHERE f.ftserver = v_server AND n.nspname = discovery_schema AND o.option_name = 'layer'
+  WHERE s.srvname=p_server_name AND (n.nspname=discovery_schema OR c.oid=ANY(prepared_tables))
+    AND layer.option_name='layer'
+  ORDER BY layer.option_value
   LOOP
-    EXECUTE format('ALTER FOREIGN TABLE %I.%I RENAME TO %I', discovery_schema, discovered.relname, discovered.table_base || '_source');
-    EXECUTE format('ALTER FOREIGN TABLE %I.%I SET SCHEMA mirror', discovery_schema, discovered.table_base || '_source');
-    RETURN NEXT to_regclass(format('mirror.%I', discovered.table_base || '_source'));
+    RETURN NEXT mirror.register_foreign_layer(p_server_name,discovered.original_name,discovered.adapter::regclass,
+      'wfs',p_wfs_url,
+      CASE WHEN discovered.is_prepared THEN regexp_replace(discovered.relname,'_source$','') END,
+      'source',discovered.title,discovered.description,v_fees,v_access_constraints,discovered.source_revision_at,discovered.extent);
   END LOOP;
+  IF (SELECT count(*) FROM mirror.registry WHERE source_name=p_server_name)<>expected_layers THEN
+    RAISE EXCEPTION 'Discovered/prepared adapters do not cover every advertised WFS layer exactly once.';
+  END IF;
   -- RESTRICT catches discovered layers without matching capabilities metadata.
   EXECUTE format('DROP SCHEMA %I RESTRICT', discovery_schema);
 END;
 $$;
+COMMENT ON FUNCTION mirror.register_wfs_source(text,text,regclass[]) IS 'Administrator invoker-security whole-service registration with optional prepared ogr_fdw adapters. Fetches and preserves WFS metadata and advertised revisions; imports ordinary layers through GDAL, excludes prepared layers from generated DDL, and finalizes every layer atomically through register_foreign_layer. Prepared tables must bind distinct advertised layers on the same read-only server; their readable names (without optional _source suffix) select explicit table_base aliases. Empty array uses normal discovery. Missing layers, collisions, invalid adapters or metadata errors roll back the caller transaction. Returns adapter regclasses. Example: SELECT * FROM mirror.register_wfs_source(''waerme'',''https://gdi.berlin.de/services/wfs/waermeplanung'',ARRAY[''scratch.waerme_ubahn_source''::regclass]);';
 
--- Invoker security: the caller supplies its own schema and foreign-server privileges.
-
-COMMENT ON FUNCTION mirror.register_wfs_source(text, text) IS
-  'DBA helper: registers all advertised WFS layers as read-only ogr_fdw foreign tables and mirror.registry rows. Records source identity, whole-source selection, first registration and advertised geographic bounds in EPSG:4326 when available; derives _stored names. Published layer titles, abstracts and service-level fees/access constraints are preserved in their original language; absent elements remain NULL. HTTP, XML or layer-matching errors roll back registration. Last import remains NULL until feature storage. Returns foreign table names as regclass values. Registry name limits and relation collisions cause the whole call to roll back, including any newly created server. Linked ISO dataset revision dates populate source_revision_at. Repeated registration is not a refresh. Requires caller database/schema/server and registry-write privileges, normally utt_admin membership. Example: SELECT * FROM mirror.register_wfs_source(''berlin_alkis'', ''https://gdi.berlin.de/services/wfs/alkis'');';
+CREATE OR REPLACE FUNCTION mirror.register_wfs_source(p_server_name text,p_wfs_url text)
+RETURNS SETOF regclass LANGUAGE sql SECURITY INVOKER SET search_path=pg_catalog AS $$
+  SELECT * FROM mirror.register_wfs_source(p_server_name,p_wfs_url,ARRAY[]::regclass[]);
+$$;
+COMMENT ON FUNCTION mirror.register_wfs_source(text,text) IS 'Administrator whole-service WFS registration using normal GDAL discovery and shared identifier validation. Preserves original metadata and registers every layer atomically; returns source adapter regclasses. No feature ingestion occurs. Invoker permissions and caller transaction apply. Use the three-argument overload for prepared collision-prone layers; existing read-only server options such as EXPOSE_GML_ID=NO are retained. Example: SELECT * FROM mirror.register_wfs_source(''berlin_alkis'',''https://gdi.berlin.de/services/wfs/alkis'');';
 
 -- Manual example; not executed during initialization:
 -- SELECT * FROM mirror.register_wfs_source(
@@ -486,7 +640,7 @@ COMMENT ON FUNCTION mirror.read_geotiff(text) IS
 -- GeoTIFFs use their filename as layer_name and a collision-checked naming base.
 CREATE OR REPLACE FUNCTION mirror.register_file_source(
   source_name text, file_path text,
-  driver text DEFAULT NULL, open_options text DEFAULT NULL
+  driver text, open_options text, prepared_tables regclass[]
 )
 RETURNS SETOF regclass
 LANGUAGE plpgsql
@@ -500,10 +654,14 @@ DECLARE
   raster_layer text;
   layer_extent public.geometry;
   discovery_schema text := 'discovery_' || mirror.object_base(source_name);
-  base_name text;
+  base_name text; prepared record; prepared_layers text[]:='{}'; import_names text;
 BEGIN
   IF source_name IS NULL OR btrim(source_name) = '' OR octet_length(source_name) > 63 THEN
     RAISE EXCEPTION 'Source name must contain 1 to 63 bytes.';
+  END IF;
+  IF prepared_tables IS NULL OR array_ndims(prepared_tables)>1
+    OR EXISTS(SELECT FROM unnest(prepared_tables) t GROUP BY t HAVING t IS NULL OR count(*)>1) THEN
+    RAISE EXCEPTION 'prepared_tables must contain distinct non-NULL adapters.';
   END IF;
   -- Use container paths, never host drive letters, URLs, or GDAL connection strings.
   -- Source files and any sidecars/symlinks remain under trusted DBA administration.
@@ -516,17 +674,27 @@ BEGIN
     RAISE EXCEPTION 'driver must be a GDAL driver name or NULL for detection.';
   END IF;
   IF EXISTS (SELECT FROM mirror.registry r WHERE r.source_name = register_file_source.source_name)
-    OR EXISTS (SELECT FROM pg_foreign_server s WHERE s.srvname = register_file_source.source_name) THEN
+    OR (cardinality(prepared_tables)=0 AND EXISTS (SELECT FROM pg_foreign_server s WHERE s.srvname = register_file_source.source_name)) THEN
     RAISE EXCEPTION 'Source/server % already exists; registration is not a refresh.', source_name;
   END IF;
 
   -- Minimal raster adapter: a single self-contained GeoTIFF, one registry layer.
   -- Other file formats retain the OGR vector path (including vector GeoPackages).
   IF driver = 'GTiff' OR (driver IS NULL AND file_path ~* '\.(tif|tiff)$') THEN
+    IF cardinality(prepared_tables)>0 THEN RAISE EXCEPTION 'Prepared foreign tables apply to vector datasets, not the GeoTIFF adapter.'; END IF;
     IF open_options IS NOT NULL THEN
       RAISE EXCEPTION 'GeoTIFF open_options are not supported.';
     END IF;
     base_name := mirror.object_base(source_name);
+    PERFORM mirror.identifier_name(base_name,37);
+    LOCK TABLE mirror.registry IN SHARE ROW EXCLUSIVE MODE;
+    IF EXISTS(SELECT FROM mirror.registry r WHERE r.table_base IS NOT NULL
+        AND ARRAY[base_name,base_name||'_source',base_name||'_staging',base_name||'_stored']
+          && ARRAY[r.table_base,r.table_base||'_source',r.table_base||'_staging',r.table_base||'_stored'])
+      OR EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='mirror' AND c.relname=ANY(ARRAY[base_name,base_name||'_source',base_name||'_staging',base_name||'_stored'])) THEN
+      RAISE EXCEPTION 'Raster physical object family overlaps an existing relation or registration. Supply a distinct readable source alias.' USING ERRCODE='42P07';
+    END IF;
     raster_layer := regexp_replace(file_path, '^.*/', '');
     EXECUTE format(
       'CREATE VIEW mirror.%I WITH (security_invoker = true) AS
@@ -549,30 +717,52 @@ BEGIN
   IF open_options IS NOT NULL THEN
     server_options := server_options || format(', open_options %L', open_options);
   END IF;
-  EXECUTE format('CREATE SERVER %I FOREIGN DATA WRAPPER ogr_fdw OPTIONS (%s)', source_name, server_options);
+  IF NOT EXISTS(SELECT FROM pg_foreign_server s WHERE s.srvname=register_file_source.source_name) THEN
+    EXECUTE format('CREATE SERVER %I FOREIGN DATA WRAPPER ogr_fdw OPTIONS (%s)', source_name, server_options);
+  ELSIF NOT EXISTS(SELECT FROM pg_foreign_server s JOIN pg_foreign_data_wrapper w ON w.oid=s.srvfdw
+      WHERE s.srvname=register_file_source.source_name AND w.fdwname='ogr_fdw'
+        AND s.srvoptions @> ARRAY['datasource='||file_path,'updateable=false']
+        AND (driver IS NULL OR s.srvoptions @> ARRAY['format='||driver])
+        AND (open_options IS NULL OR s.srvoptions @> ARRAY['open_options='||open_options])) THEN
+    RAISE EXCEPTION 'Prepared file server options do not match the requested read-only dataset.';
+  END IF;
+  SELECT s.oid INTO server_oid FROM pg_foreign_server s WHERE s.srvname=register_file_source.source_name;
+  FOR prepared IN SELECT t.adapter,f.ftserver,o.option_value AS original_name
+      FROM unnest(prepared_tables) t(adapter) LEFT JOIN pg_foreign_table f ON f.ftrelid=t.adapter
+      LEFT JOIN LATERAL (SELECT option_value FROM pg_options_to_table(f.ftoptions) WHERE option_name='layer') o ON true
+  LOOP
+    IF prepared.ftserver IS DISTINCT FROM server_oid OR prepared.original_name IS NULL OR prepared.original_name=ANY(prepared_layers) THEN
+      RAISE EXCEPTION 'Prepared adapters must bind distinct layers on the requested file server.';
+    END IF;
+    -- ogr_fdw matches EXCEPT against raw table names, before PostgreSQL truncation.
+    IF octet_length(prepared.original_name)>63 THEN
+      RAISE EXCEPTION 'Long raw file-layer names require direct register_foreign_layer with an explicit adapter.';
+    END IF;
+    prepared_layers:=array_append(prepared_layers,prepared.original_name);
+  END LOOP;
+  SELECT string_agg(format('%I',name),',' ORDER BY name) INTO import_names FROM unnest(prepared_layers) u(name);
 
   EXECUTE format('CREATE SCHEMA %I', discovery_schema);
-  EXECUTE format(
-    'IMPORT FOREIGN SCHEMA ogr_all FROM SERVER %I INTO %I
-     OPTIONS (launder_table_names %L, launder_column_names %L)', source_name, discovery_schema, 'false', 'false');
+  IF cardinality(prepared_tables)=0 THEN
+    EXECUTE format('IMPORT FOREIGN SCHEMA ogr_all FROM SERVER %I INTO %I OPTIONS (launder_table_names %L,launder_column_names %L)',source_name,discovery_schema,'false','false');
+  ELSE
+    EXECUTE format('IMPORT FOREIGN SCHEMA ogr_all EXCEPT (%s) FROM SERVER %I INTO %I OPTIONS (launder_table_names %L,launder_column_names %L)',import_names,source_name,discovery_schema,'false','false');
+  END IF;
 
   SELECT s.oid INTO server_oid FROM pg_foreign_server s
   WHERE s.srvname = register_file_source.source_name;
   FOR layer IN
-    SELECT c.oid, c.relname, options.option_value AS original_name
+    SELECT c.oid,c.relname,c.oid=ANY(prepared_tables) AS is_prepared,options.option_value AS original_name
     FROM pg_foreign_table f JOIN pg_class c ON c.oid = f.ftrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
     CROSS JOIN LATERAL pg_options_to_table(f.ftoptions) options
-    WHERE f.ftserver = server_oid AND n.nspname = discovery_schema AND options.option_name = 'layer'
+    WHERE f.ftserver=server_oid AND (n.nspname=discovery_schema OR c.oid=ANY(prepared_tables)) AND options.option_name='layer'
     ORDER BY c.relname
   LOOP
-    base_name := mirror.object_base(source_name,layer.original_name);
-    EXECUTE format('ALTER FOREIGN TABLE %I.%I RENAME TO %I', discovery_schema, layer.relname, base_name || '_source');
-    EXECUTE format('ALTER FOREIGN TABLE %I.%I SET SCHEMA mirror', discovery_schema, base_name || '_source');
-    layer_extent := mirror.layer_extent(layer.oid::regclass);
-    INSERT INTO mirror.registry (source_name, layer_name, source_type, source_url, import_scope, table_base, extent)
-    VALUES (source_name, layer.original_name, 'file', file_path, 'source', base_name, layer_extent);
-    RETURN NEXT layer.oid::regclass;
+    layer_extent:=mirror.layer_extent(layer.oid::regclass);
+    RETURN NEXT mirror.register_foreign_layer(source_name,layer.original_name,layer.oid::regclass,'file',file_path,
+      CASE WHEN layer.is_prepared THEN regexp_replace(layer.relname,'_source$','') END,
+      'source',extent=>layer_extent);
   END LOOP;
   EXECUTE format('DROP SCHEMA %I RESTRICT', discovery_schema);
   IF NOT EXISTS (SELECT FROM mirror.registry r WHERE r.source_name = register_file_source.source_name) THEN
@@ -580,9 +770,13 @@ BEGIN
   END IF;
 END;
 $$;
+COMMENT ON FUNCTION mirror.register_file_source(text,text,text,text,regclass[]) IS 'Administrator invoker-security registration of all vector layers below /source-files, optionally using prepared read-only ogr_fdw adapters for collisions. Ordinary layers still use GDAL discovery; adapter finalization shares naming, native column mappings and object-family checks with WFS. Returns adapter regclasses and computes extents without storing source rows. Prepared table names select readable physical aliases; raw file layers over 63 bytes use direct register_foreign_layer. GeoTIFF retains its self-contained 256 MiB decoder, rejects prepared tables/open_options and registers stable tile key rid. Errors roll back caller transaction. Example: SELECT * FROM mirror.register_file_source(''roads'',''/source-files/roads.gpkg'',NULL,NULL,ARRAY[''scratch.roads_source''::regclass]);';
 
-COMMENT ON FUNCTION mirror.register_file_source(text, text, text, text) IS
-  'DBA invoker-security registration: discovers all vector layers in a local dataset below /source-files using ogr_fdw, creates read-only source relations and source_type=file registry rows, and returns their regclass names. GeoTIFF (.tif/.tiff with no driver, or explicit GTiff) registers one registry-named _source view and one layer named after the filename, with stable tile key rid; every read inventories the entire self-contained raster. It validates by decoding but persists no pixels; requires a self-contained file at most 256 MiB and no open_options. Other formats use OGR vector discovery. Registration scans file geometry/raster bounds into registry.extent in EPSG:4326 (NULL for unknown SRID or empty/nonspatial data). No source rows are stored until store_layer or the batch procedure runs. GDAL detects the driver unless supplied; open_options passes driver-specific options. Published metadata is left NULL because no generic metadata extraction is implemented. Unsupported/unreadable files, empty datasets, name collisions roll back the entire registration. Files remain untouched. Example: SELECT * FROM mirror.register_file_source(''buildings'', ''/source-files/berlin/buildings.gpkg''); CSV: SELECT * FROM mirror.register_file_source(''points'', ''/source-files/points.csv'', ''CSV'', ''X_POSSIBLE_NAMES=longitude Y_POSSIBLE_NAMES=latitude'');';
+CREATE OR REPLACE FUNCTION mirror.register_file_source(source_name text,file_path text,driver text DEFAULT NULL,open_options text DEFAULT NULL)
+RETURNS SETOF regclass LANGUAGE sql SECURITY INVOKER SET search_path=pg_catalog AS $$
+  SELECT * FROM mirror.register_file_source(source_name,file_path,driver,open_options,ARRAY[]::regclass[]);
+$$;
+COMMENT ON FUNCTION mirror.register_file_source(text,text,text,text) IS 'Administrator file registration retaining the original public defaults and invoker permissions. Delegates vector GDAL discovery to shared naming/finalization and GeoTIFF to the unchanged bounded decoder. Returns source adapter regclasses, metadata only; call store_layer to ingest. Unsupported files, collisions or invalid paths roll back the caller transaction. Example: SELECT * FROM mirror.register_file_source(''roads'',''/source-files/roads.gpkg'');';
 
 -- A bounded reader fingerprints native files without decoding or loading them into PostGIS.
 CREATE FUNCTION mirror.file_evidence(file_path text)
@@ -698,27 +892,36 @@ BEGIN
         SELECT a.attname::text AS column_name,a.attnum::integer AS ordinal,
           a.atttypid AS type_oid,a.atttypmod AS type_modifier,a.attcollation AS collation_oid,
           format_type(a.atttypid,a.atttypmod) AS type_name,
-          col_description(source_oid,sa.attnum) AS description
+          col_description(source_oid,sa.attnum) AS description,
+          CASE WHEN w.fdwname='ogr_fdw' AND lower(sa.attname)='fid'
+              AND sa.atttypid IN ('int4'::regtype,'int8'::regtype) THEN NULL
+            WHEN sc.relkind='v' THEN NULL
+            ELSE coalesce(mapping.option_value,sa.attname::text) END AS source_column_name
         FROM pg_attribute a
         LEFT JOIN pg_attribute sa ON sa.attrelid=source_oid AND sa.attname=a.attname AND NOT sa.attisdropped
+        LEFT JOIN pg_class sc ON sc.oid=source_oid
+        LEFT JOIN pg_foreign_table sf ON sf.ftrelid=source_oid
+        LEFT JOIN pg_foreign_server ss ON ss.oid=sf.ftserver
+        LEFT JOIN pg_foreign_data_wrapper w ON w.oid=ss.srvfdw
+        LEFT JOIN LATERAL (SELECT option_value FROM pg_options_to_table(sa.attfdwoptions) WHERE option_name='column_name') mapping ON true
         WHERE a.attrelid=to_regclass(format('mirror.%I',staging)) AND a.attnum>0 AND NOT a.attisdropped
       ), matching AS (
         SELECT DISTINCT c.structure_version FROM mirror.source_columns c
         WHERE c.registry_row_id=entry.row_id AND NOT EXISTS (
-          (SELECT column_name,ordinal,type_oid,type_modifier,collation_oid,type_name,description FROM incoming
-           EXCEPT SELECT column_name,ordinal,type_oid,type_modifier,collation_oid,type_name,description
+          (SELECT column_name,ordinal,type_oid,type_modifier,collation_oid,type_name,description,source_column_name FROM incoming
+           EXCEPT SELECT column_name,ordinal,type_oid,type_modifier,collation_oid,type_name,description,source_column_name
            FROM mirror.source_columns WHERE registry_row_id=entry.row_id AND structure_version=c.structure_version)
           UNION ALL
-          (SELECT column_name,ordinal,type_oid,type_modifier,collation_oid,type_name,description
+          (SELECT column_name,ordinal,type_oid,type_modifier,collation_oid,type_name,description,source_column_name
            FROM mirror.source_columns WHERE registry_row_id=entry.row_id AND structure_version=c.structure_version
-           EXCEPT SELECT column_name,ordinal,type_oid,type_modifier,collation_oid,type_name,description FROM incoming)
+           EXCEPT SELECT column_name,ordinal,type_oid,type_modifier,collation_oid,type_name,description,source_column_name FROM incoming)
         )
       ), chosen AS (
         SELECT coalesce((SELECT min(structure_version) FROM matching),
           (SELECT coalesce(max(structure_version),0)+1 FROM mirror.source_columns WHERE registry_row_id=entry.row_id)) AS version,
           NOT EXISTS(SELECT FROM matching) AS is_new
       ), inserted AS (
-        INSERT INTO mirror.source_columns
+        INSERT INTO mirror.source_columns(registry_row_id,structure_version,column_name,ordinal,type_oid,type_modifier,collation_oid,type_name,description,source_column_name)
         SELECT entry.row_id,chosen.version,incoming.* FROM incoming CROSS JOIN chosen WHERE chosen.is_new
       )
       SELECT version INTO captured_revision FROM chosen;
@@ -916,15 +1119,23 @@ BEGIN
     history_oid := to_regclass(format('mirror.%I',entry.stored_table));
     IF history_oid IS NULL THEN
       EXECUTE format('CREATE TABLE mirror.%I AS SELECT * FROM %s WITH NO DATA',entry.stored_table,stage_oid::regclass);
-      EXECUTE format('ALTER TABLE mirror.%I ADD COLUMN row_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-        ADD COLUMN utt_txn tstzrange NOT NULL, ADD COLUMN import_id bigint NOT NULL REFERENCES mirror.import(import_id),
+      EXECUTE format('ALTER TABLE mirror.%I ADD COLUMN row_id bigint GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME mirror.%I),
+        ADD COLUMN utt_txn tstzrange NOT NULL, ADD COLUMN import_id bigint NOT NULL,
         ADD COLUMN utt_key text NOT NULL,
-        ADD CHECK(NOT isempty(utt_txn) AND NOT lower_inf(utt_txn) AND isfinite(lower(utt_txn))
+        ADD CONSTRAINT %I PRIMARY KEY(row_id),
+        ADD CONSTRAINT %I FOREIGN KEY(import_id) REFERENCES mirror.import(import_id),
+        ADD CONSTRAINT %I CHECK(NOT isempty(utt_txn) AND NOT lower_inf(utt_txn) AND isfinite(lower(utt_txn))
           AND lower_inc(utt_txn) AND NOT upper_inc(utt_txn) AND (upper_inf(utt_txn) OR isfinite(upper(utt_txn)))),
-        ADD EXCLUDE USING gist(utt_key WITH =,utt_txn WITH &&)',entry.stored_table);
+        ADD CONSTRAINT %I EXCLUDE USING gist(utt_key WITH =,utt_txn WITH &&)',entry.stored_table,
+        mirror.identifier_name(entry.table_base,39)||'_history_row_id_sequence',
+        mirror.identifier_name(entry.table_base,46)||'_history_identity',
+        mirror.identifier_name(entry.table_base,43)||'_history_import_link',
+        mirror.identifier_name(entry.table_base,43)||'_history_system_time',
+        mirror.identifier_name(entry.table_base,46)||'_history_key_time');
       EXECUTE format('CREATE TRIGGER protect_history BEFORE INSERT OR UPDATE OR DELETE ON mirror.%I FOR EACH ROW EXECUTE FUNCTION mirror.protect_history(%L)',entry.stored_table,entry.row_id::text);
       EXECUTE format('CREATE TRIGGER protect_history_truncate BEFORE TRUNCATE ON mirror.%I EXECUTE FUNCTION mirror.protect_history()',entry.stored_table);
-      EXECUTE format('CREATE INDEX ON mirror.%I(utt_key) WHERE upper_inf(utt_txn)',entry.stored_table);
+      EXECUTE format('CREATE INDEX %I ON mirror.%I(utt_key) WHERE upper_inf(utt_txn)',
+        mirror.identifier_name(entry.table_base,37)||'_history_current_key_index',entry.stored_table);
       history_oid := to_regclass(format('mirror.%I',entry.stored_table));
     ELSE
       EXECUTE format('LOCK TABLE %s IN SHARE ROW EXCLUSIVE MODE',history_oid::regclass);
@@ -977,9 +1188,11 @@ BEGIN
     EXECUTE format('CREATE OR REPLACE VIEW mirror.%I WITH (security_invoker=true) AS SELECT %s FROM %s WHERE upper_inf(utt_txn)',entry.table_base,columns_sql,history_oid::regclass);
     FOR attr IN SELECT * FROM mirror.source_columns WHERE registry_row_id=entry.row_id AND structure_version=pending.structure_version LOOP
       IF attr.type_oid='public.geometry'::regtype AND NOT EXISTS(SELECT FROM pg_index WHERE indrelid=history_oid AND indkey[0]=(SELECT attnum FROM pg_attribute WHERE attrelid=history_oid AND attname=attr.column_name) AND indisvalid) THEN
-        EXECUTE format('CREATE INDEX ON %s USING gist(%I)',history_oid::regclass,attr.column_name);
+        EXECUTE format('CREATE INDEX %I ON %s USING gist(%I)',
+          mirror.identifier_name(entry.table_base||'_'||attr.column_name,48)||'_geometry_index',history_oid::regclass,attr.column_name);
       ELSIF attr.type_oid='public.raster'::regtype AND NOT EXISTS(SELECT FROM pg_index WHERE indrelid=history_oid AND indexprs IS NOT NULL) THEN
-        EXECUTE format('CREATE INDEX ON %s USING gist(public.ST_ConvexHull(%I))',history_oid::regclass,attr.column_name);
+        EXECUTE format('CREATE INDEX %I ON %s USING gist(public.ST_ConvexHull(%I))',
+          mirror.identifier_name(entry.table_base||'_'||attr.column_name,50)||'_raster_index',history_oid::regclass,attr.column_name);
       END IF;
     END LOOP;
 

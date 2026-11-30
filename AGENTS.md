@@ -151,13 +151,18 @@ PostgreSQL so the team can understand, discuss and maintain them together.
   ordinary attributes; do not infer valid-time ranges or add a second time axis.
   Avoid redundant timestamps.
 - Existing interfaces describe the current implementation. Check their callers before
-  replacement or removal. This is a changing prototype: existing database contents
-  need not be preserved, and fresh initialization is the implementation target. Do
-  not normally write migration SQL or compatibility code during development.
-  Create a development migration only when explicitly requested by the user;
-  each request authorizes that specific change, not future migrations.
-  The authorized dbmate workflow starts at tagged v0.1.0: retain that initialization
-  baseline and put approved incremental SQL changes in `uttdb/migrations/sql/`.
+  replacement or removal. For every authorized UTT core change, update the canonical
+  definitions in `uttdb/init/` with focused edits, create the corresponding incremental
+  development migration in `uttdb/migrations/sql/`, register its identifier explicitly
+  in `uttdb/init/999-schema-migrations.sql`, and validate both fresh initialization
+  and upgrade from the previous release. Initialization represents the current
+  implementation; migrations represent transitions from tagged v0.1.0 onward.
+  When consolidating development migrations into a release-to-release migration,
+  replace their explicit 999 history entries with the consolidated identifier.
+  Previously released migration files and identifiers remain immutable.
+  Arbitrary changes to UTT-managed objects outside the official sequence are local
+  forks; compatibility is not guaranteed. UTT provides no automatic conflict
+  resolution or comprehensive schema verification.
   Release upgrades must preserve research data, accepted history, accounts,
   permissions and project objects. Never replay initialization against a deployment.
   Prefer focused edits to existing files over
@@ -178,9 +183,12 @@ PostgreSQL so the team can understand, discuss and maintain them together.
   after upstream PostGIS/3DCityDB initialization. Editing init SQL does not update an
   existing database.
 - Database migrations run explicitly from the workstation wrappers under
-  `uttdb/migrations/`, never during Docker startup. Both fresh and existing databases
-  adopt administrator-verified v0.1.0 and replay the same released migration sequence. Dbmate owns
-  the workflow for `utt_pkg.schema_migrations`; the existing 902 policy supplies
+  `uttdb/migrations/`, never during Docker startup. Fresh databases receive the current
+  canonical implementation and explicit incorporated identifiers from final init file
+  `999-schema-migrations.sql` with execution_mode `init`. Existing tagged v0.1.0
+  databases adopt the baseline and execute incremental changes through dbmate, with
+  execution_mode defaulting to `migration`. Dbmate owns incremental history;
+  the existing 902 policy supplies
   ownership and grants. This is one operational metadata table in addition to the
   four source/curation metadata tables, not a second provenance/version subsystem.
 - Keep `uttdb/migrations/tests/` during migration-workflow development and validation;
@@ -309,8 +317,9 @@ PostgreSQL so the team can understand, discuss and maintain them together.
   [docs/user-guide.md](docs/user-guide.md), complete interface contracts in
   [docs/api-reference.md](docs/api-reference.md), and routine comments.
 - Use rollback-only database checks where practical. Distinguish repository changes
-  from changes applied to a running database. Do not add migration files or plan live-data
-  conversion unless explicitly requested by the user.
+  from changes applied to a running database. Each authorized core implementation
+  change includes its corresponding incremental migration and explicit 999 entry;
+  do not plan live-data conversion outside that authorized scope.
 
 ## Source capture and acceptance rules
 
@@ -351,8 +360,14 @@ PostgreSQL so the team can understand, discuss and maintain them together.
 - For each row source, use a read-only `_source` adapter, one pending `_staging`
   snapshot, one `_stored` history table and an ordinary read-only current view.
   Registry-controlled base names must be unique across registrations and readable.
-  Normalize source/layer words without hashes or truncation, reject bases over
-  48 bytes and reject collisions explicitly.
+  Keep original layer identities separate from physical bases. Preserve fitting
+  existing candidates; for new overlong candidates, remove the layer namespace
+  from the physical candidate and shorten at word boundaries to 48 bytes. Never
+  add hashes or counters. Validate complete relation families and require explicit
+  readable prepared-adapter names for unresolved collisions. Keep assigned bases immutable.
+  Preserve native foreign-column mappings in source_columns.source_column_name;
+  do not backfill historical unknowns from today's adapter. GDAL/ogr_fdw remain
+  unmodified; prepared adapters bypass upstream DDL collisions before creation.
   Current views must not duplicate storage or expose write access through base tables.
 - Preserve source columns, types and values in staging; do not filter, curate or add
   technical version columns there. Keep revision evidence separately. Document

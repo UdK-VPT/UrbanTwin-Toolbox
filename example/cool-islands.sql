@@ -157,16 +157,23 @@ BEGIN;
 COMMIT;
 
 -- Entry 6: Gebäudehöhen (Umweltatlas).
+-- Requires the identifier-registration migration. The XML feature identifier and
+-- published gml_id property differ. Explicitly omit GDAL's extra XML-ID field;
+-- retain the published gml_id. Do not use this option if both identifiers are needed.
 BEGIN;
+  CREATE SERVER gebaeudehoehen FOREIGN DATA WRAPPER ogr_fdw OPTIONS (
+    datasource 'WFS:https://gdi.berlin.de/services/wfs/ua_gebaeudehoehen',
+    format 'WFS',updateable 'false',open_options 'EXPOSE_GML_ID=NO',
+    config_options 'GDAL_HTTP_TIMEOUT=300 GDAL_HTTP_CONNECTTIMEOUT=10');
   SELECT * FROM mirror.register_wfs_source(
     'gebaeudehoehen', 'https://gdi.berlin.de/services/wfs/ua_gebaeudehoehen'
   );
 COMMIT;
 
 -- Entry 7: Stadtstruktur (Umweltatlas).
--- BLOCKED by existing UTT naming rules: some advertised layer names alone
--- exceed 48 bytes. This registration will fail atomically; a shorter source
--- name cannot resolve it. Run other registration blocks independently.
+-- Requires the identifier-registration migration: overlong physical candidates
+-- omit the namespace and shorten at word boundaries. Inspect returned table_base
+-- names; original layer identities remain unchanged. Ambiguity requires an alias.
 BEGIN;
   SELECT * FROM mirror.register_wfs_source(
     'stadtstruktur', 'https://gdi.berlin.de/services/wfs/ua_stadtstruktur'
@@ -196,11 +203,65 @@ BEGIN;
 COMMIT;
 
 -- Entry 12 and 13: Wärmeplan and Nahwärmenetze (one shared service).
--- wp = Wärmeplanung; the short name keeps generated names within 48 bytes.
+-- Requires the identifier-registration migration. Three layers publish an integer
+-- fid alongside OGR's technical fid. Native column_name mappings retain both.
+-- Definitions were inspected with upstream ogr_fdw_info on 2026-11-30. Verify
+-- them against the published schema before using this recipe with later revisions.
 BEGIN;
+  CREATE SERVER wp FOREIGN DATA WRAPPER ogr_fdw OPTIONS (
+    datasource 'WFS:https://gdi.berlin.de/services/wfs/waermeplanung',
+    format 'WFS',updateable 'false',
+    config_options 'GDAL_HTTP_TIMEOUT=300 GDAL_HTTP_CONNECTTIMEOUT=10');
+  CREATE SCHEMA ci_ogr_adapters;
+  CREATE FOREIGN TABLE ci_ogr_adapters.wp_ubahn_source (
+    fid bigint,
+    geom geometry(MultiPoint,25833),
+    gml_id character varying,
+    potenzial character varying,
+    typ character varying,
+    info character varying,
+    bahnhof character varying,
+    abw_nutz character varying,
+    linie character varying,
+    beg_u_mess character varying,
+    lage character varying,
+    abw_leist_kw character varying,
+    abw_menge_kwha character varying,
+    flaechenverf_bau_anl character varying,
+    tunnel_hoehe character varying,
+    source_fid bigint OPTIONS (column_name 'fid')
+  ) SERVER wp OPTIONS(layer 'waermeplanung:cb_abwaerme_ubahn');
+  CREATE FOREIGN TABLE ci_ogr_adapters.wp_gewerbe_abwaerme_source (
+    fid bigint,
+    geom geometry(MultiPoint,25833),
+    gml_id character varying,
+    potenzial character varying,
+    typ character varying,
+    abw_nutz character varying,
+    abw_hoehe character varying,
+    info character varying,
+    source_fid bigint OPTIONS (column_name 'fid')
+  ) SERVER wp OPTIONS(layer 'waermeplanung:ca_abwaerme_gew_ind');
+  CREATE FOREIGN TABLE ci_ogr_adapters.wp_isu_abwaerme_source (
+    fid bigint,
+    geom geometry(MultiSurface,25833),
+    gml_id character varying,
+    potenzial character varying,
+    typ character varying,
+    info character varying,
+    source_fid bigint OPTIONS (column_name 'fid'),
+    schl5 character varying
+  ) SERVER wp OPTIONS(layer 'waermeplanung:cc_abwaerme_isu5');
   SELECT * FROM mirror.register_wfs_source(
-    'wp', 'https://gdi.berlin.de/services/wfs/waermeplanung'
-  );
+    'wp','https://gdi.berlin.de/services/wfs/waermeplanung',
+    ARRAY['ci_ogr_adapters.wp_ubahn_source'::regclass,
+          'ci_ogr_adapters.wp_gewerbe_abwaerme_source'::regclass,
+          'ci_ogr_adapters.wp_isu_abwaerme_source'::regclass]);
+  DROP SCHEMA ci_ogr_adapters RESTRICT;
+  -- The complete 194-row U-Bahn snapshot passed non-NULL/unique key validation
+  -- in the disposable development DB. Other layers still need explicit key review.
+  UPDATE mirror.registry SET stable_key=ARRAY['source_fid']
+  WHERE source_name='wp' AND layer_name='waermeplanung:cb_abwaerme_ubahn';
 COMMIT;
 
 -- Entry 14: Gebäudealter der Wohnbebauung.

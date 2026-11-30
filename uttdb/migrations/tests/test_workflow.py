@@ -33,6 +33,10 @@ class Workflow(unittest.TestCase):
         cls.addClassCleanup(cls.temporary.cleanup)
         cls.root = Path(cls.temporary.name) / 'repository' / 'uttdb' / 'migrations'
         shutil.copytree(ROOT, cls.root, ignore=shutil.ignore_patterns('tests', '__pycache__', '.env'))
+        # This suite tests dbmate adoption/ordering, independently of later UTT fixes.
+        for migration in (cls.root / 'sql').glob('*.sql'):
+            if migration.name != '20261111000000_baseline_v0-1-0.sql':
+                migration.unlink()
         (cls.root / '.env').write_text('# Test connection supplied through environment variables.\n', encoding='utf-8')
         if os.name == 'nt':
             cls.wrapper = [str(cls.root / 'dbmate.cmd')]

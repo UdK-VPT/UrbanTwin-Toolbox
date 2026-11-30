@@ -71,6 +71,13 @@ Configuration override flags and database creation/deletion commands are exclude
 
 ## Who fills the migration history?
 
+Canonical implementation lives under `uttdb/init/`; migrations describe incremental
+transitions. Fresh initialization ends with `999-schema-migrations.sql`, explicitly
+creating and seeding history with mode `init`, so dbmate skips incorporated changes.
+Existing v0.1.0 installations adopt the verified baseline and execute upgrades.
+The separate execution-mode migration also handles databases whose original baseline
+is already recorded; no applied migration must be replayed.
+
 The adoption baseline only adds history metadata: `applied_at` records insertion
 time automatically, and nullable `from_tag`/`to_tag` record an explicitly supplied
 release transition. It does not install or verify UTT. Release migrations set
@@ -79,13 +86,14 @@ the history defaults consume these values before the transaction commits. The
 baseline records `NULL` to `v0.1.0`; untagged development migrations leave the tags NULL.
 
 Dbmate inserts only `version`. **PostgreSQL fills the other columns**, using the
-defaults installed by the baseline:
+defaults installed by initialization or incremental migrations:
 
 | Column | Supplied by |
 |---|---|
 | `version` | Dbmate, from the migration filename's timestamp prefix. |
 | `applied_at` | PostgreSQL's `clock_timestamp()` default when the history row is inserted. |
 | `from_tag`, `to_tag` | PostgreSQL defaults reading the migration's transaction-local `SET LOCAL` values; NULL when absent/empty. |
+| `execution_mode` | Explicit `init` in 999; default `migration` for dbmate, including older recorded rows when this column is added. |
 
 These extra columns are a small UTT customization, not built-in dbmate metadata.
 The Bash, PowerShell and CMD wrappers do not insert or update history rows, timestamps
@@ -101,6 +109,25 @@ the boundary between initialization, migration history and research data.
 
 `tests/` is development-only. Run the checks during development and release
 validation, then remove this directory before squash-merging into `main`.
+
+For the initialization/upgrade comparison, supply standard libpq `PG*` connection
+settings for local `uttdb:5432`, unset `DATABASE_URL`, and set `UTT_TEST_TEMPLATE`
+to an empty disposable tagged-v0.1.0 reference with upstream schemas/extensions
+already installed (including pg_cron). Then run:
+
+```sh
+python3 uttdb/migrations/tests/create_identifier_fixture.py
+python3 uttdb/migrations/tests/installation_paths.py
+```
+
+The comparison creates four new `utt_migration_test_paths_*` databases and refuses
+to replace existing databases. It replays current or tagged UTT initialization after
+removing UTT objects only from those disposable clones. It compares core schema dumps,
+owners, grants and comments; verifies preserved accepted history/project data and
+permissions; checks history modes and dbmate status; and covers already-recorded
+baseline and identifier-fix migrations. It runs identifier checks on every path
+and local SQL regression fixtures under root `tests/` when available. Databases are
+retained for inspection; discard these disposable databases before repeating.
 
 Tests require Python 3, PostgreSQL 18 clients (`psql` and `pg_dump`), a populated wrapper cache, and a disposable database
 initialized from tagged `v0.1.0` with upstream schemas and extensions present. Its
@@ -121,3 +148,22 @@ baseline recording, data and structure preservation, repeat runs,
 history ownership/timestamps/release tags, strict ordering, missing files, atomic failure, cache corruption,
 duplicate identifiers and refusal to roll back the adoption baseline. It copies
 tooling into a temporary directory, so test migrations never enter `sql/` here.
+It isolates the adoption baseline from later functional migrations so its ordering
+and rollback fixtures remain independent of those changes.
+
+After applying all migrations to a separate disposable local database named
+`utt_identifier_*` (or `utt_migration_test*`), run the identifier/adapter checks:
+
+```sh
+python3 uttdb/migrations/tests/create_identifier_fixture.py
+psql -X -v ON_ERROR_STOP=1 -f uttdb/migrations/tests/identifiers.sql
+```
+
+Supply psql's test-database connection separately. The SQL suite rolls back its
+fixtures; it verifies original FID values distinct from OGR FID, reserved-name
+aliases, versioned original bindings, full object-family collisions, deterministic
+shortening and explicit alias resolution, plus both file-registration paths.
+The fixture occupies only the ignored `uttdb/source-files/utt_identifier_fixture.geojson`;
+remove only that generated file after testing. Existing SQL suites in `tests/` also
+run against an empty migrated disposable database; the database-level grants must
+match 902 when preparing a database by cloning a template.

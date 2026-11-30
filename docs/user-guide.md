@@ -69,12 +69,13 @@ docker compose logs -f uttdb
 UTTDB builds as `utt/database:local` from the pinned 3DCityDB image and adds OGR and
 HTTP extensions. On an empty database directory, upstream PostGIS/3DCityDB setup runs
 first; `900-utt-init.sh` then processes `uttdb/init/` in filename order. Files 901–903
-initialize infrastructure, privileges and mirror; 913 adds the Berlin demonstration.
+initialize infrastructure, privileges and mirror; 913 adds the Berlin demonstration;
+999 creates migration history and explicitly records incorporated changes as `init`.
 The standard Compose mount includes all of them. Mirror itself has no curation dependency.
 
 Wait for initialization to finish and check logs for SQL errors. Changing init SQL
-or initialization environment variables does not update an existing database. This
-manual does not prescribe a live-data migration.
+or initialization environment variables does not update an existing database. Use
+the [incremental upgrade workflow](#database-baseline-and-upgrades) for existing databases.
 
 ## Connecting to UTTDB
 
@@ -226,10 +227,69 @@ is not the update operation.
 Each row dataset is identified by `(source_name, layer_name)` and has one immutable
 registry `row_id`. Its readable `table_base` determines `<base>_source` (adapter),
 `<base>_staging` (pending cache), `<base>_stored` (accepted history), and `<base>`
-(current view). Names normalize source/layer words without hashes or truncation;
-empty bases, collisions and bases over 48 bytes fail. Inspect actual registry names
+(current view). Fitting physical naming candidates are retained. Overlong new
+candidates omit the layer namespace physically and shorten at word boundaries to
+48 bytes; original `layer_name` values remain intact. Colliding candidates require
+an explicit readable alias, with no generated hashes or counters. Assigned bases
+cannot be edited afterward. Inspect actual registry names
 rather than constructing them in applications. Native files use a different storage
 mode introduced later.
+
+### Exceptional OGR names
+
+UTT provides a prepared-adapter overload
+without changing ordinary two-argument calls. Use it when OGR cannot generate valid
+DDL, or when a layer needs an explicit physical alias. Prepare the complete foreign
+table on the same read-only source server, retaining the exact original `layer`
+option. Its short table name, without an optional `_source` suffix, becomes the
+physical base. For example, after preparing three heat-planning adapters:
+
+```sql
+SELECT * FROM mirror.register_wfs_source(
+  'wp', 'https://gdi.berlin.de/services/wfs/waermeplanung',
+  ARRAY['ci_ogr_adapters.wp_ubahn_source'::regclass,
+        'ci_ogr_adapters.wp_gewerbe_abwaerme_source'::regclass,
+        'ci_ogr_adapters.wp_isu_abwaerme_source'::regclass]);
+```
+
+Registration excludes those layers before upstream DDL generation, imports the
+others normally, preserves published metadata and requires coverage of the whole
+service. Prepared adapters move into `mirror` in the same transaction. The complete
+working SQL is in [example/cool-islands.sql](../example/cool-islands.sql), entries
+6 and 12/13. Do not omit source attributes when preparing an adapter; no custom WFS
+schema parser or automatic certification of an explicitly declared schema is supplied.
+
+For a published integer `fid`, retain OGR's technical identifier separately and
+map the source property explicitly:
+
+```sql
+fid bigint,
+source_fid bigint OPTIONS (column_name 'fid')
+```
+
+Configure stable keys using the exposed source attribute (`source_fid` where
+verified unique/stable), never assume OGR's technical `fid` is a stable source key.
+Published `row_id`, `import_id`, `utt_txn` and `utt_key` attributes are mapped to
+`source_` names before capture; if such an alias already exists, prepare a distinct
+explicit mapping instead. Types, values and original foreign-column bindings are
+retained. `mirror.source_columns.source_column_name` records the binding with the
+captured structure version; historical unknowns and generated OGR integer FID remain
+NULL. Stable-key column names continue to refer to the exposed PostgreSQL columns.
+Columns whose PostgreSQL names occupy 60–63 bytes require an explicit native
+`column_name` mapping; prepare a short local alias with the full original field name
+to avoid losing identity through PostgreSQL identifier truncation.
+
+Building heights has a different collision: its published `gml_id` and the XML
+feature identifier are distinct values. A source-specific server option
+`open_options 'EXPOSE_GML_ID=NO'` exposes the published property while omitting
+GDAL's extra XML-identifier field. This is an explicit adapter choice, not a global
+default or a promise to preserve both identifiers. If both are needed, use an adapter
+that exposes them distinctly before registration. Upstream GDAL and ogr_fdw are unchanged.
+
+For local vectors, the five-argument `register_file_source` overload accepts the
+same prepared-table array after `driver` and `open_options`; pass NULL for unused
+driver/options. For direct, explicitly scoped prepared registration, use
+`register_foreign_layer` as documented in the [API Reference](api-reference.md#mirrorregister_foreign_layer).
 
 ## Configuring object identity
 
@@ -767,8 +827,13 @@ temporary history was consolidated.
 
 ### Adopt the v0.1.0 baseline
 
-The tagged `v0.1.0` SQL is the starting point for this workflow. Existing v0.1.0
-deployments and fresh installations both adopt that baseline after initialization.
+Fresh installations use the current canonical SQL under `uttdb/init/`. The final
+`999-schema-migrations.sql` creates the history table and explicitly records every
+migration already incorporated into those definitions with `execution_mode = 'init'`.
+Run `status --exit-code` to confirm there are no pending migrations; do not adopt
+or replay the baseline on these installations.
+
+Existing v0.1.0 deployments use the tagged release as the upgrade starting point.
 Before the first `migrate`, the administrator must verify that the target database
 matches the tagged release. Check the deployment revision and any subsequent manual
 DDL. If its state is uncertain, compare the fixed UTT tables, routines, ownership and
@@ -799,14 +864,16 @@ Subsequent pending migrations, if present, also run in the same `migrate` invoca
 Inspect installed identifiers using ordinary read-only SQL:
 
 ```sql
-SELECT version, applied_at, from_tag, to_tag
+SELECT version, applied_at, from_tag, to_tag, execution_mode
 FROM utt_pkg.schema_migrations
 ORDER BY version;
 ```
 
 Identifiers use `YYYYMMDDHHMMSS`; they are migration identities, not semantic version
-numbers or source snapshot times. `applied_at` is the time dbmate records the migration,
-not the database's original installation date. `from_tag` and `to_tag` describe an
+numbers or source snapshot times. `applied_at` is when initialization or dbmate records
+the entry, not the original development time of each incorporated change.
+`execution_mode` distinguishes incorporated initialization changes (`init`) from
+executed incremental SQL (`migration`), including previously recorded migrations. `from_tag` and `to_tag` describe an
 explicit release transition; the baseline has `NULL` and `v0.1.0` respectively.
 Untagged development migrations leave both tags NULL. Table/column comments provide
 these explanations in database clients; wrapper `status` also shows the filenames.
@@ -815,8 +882,10 @@ history records completed operations; it does not continuously detect later manu
 
 Dbmate inserts only `version`. PostgreSQL populates `applied_at` using its
 `clock_timestamp()` column default, and `from_tag`/`to_tag` using defaults that read
-the migration's transaction-local tag settings. The baseline installs these defaults;
-release migration SQL supplies the tag values. These columns are UTT additions to
+the migration's transaction-local tag settings. `execution_mode` defaults to
+`migration`. Canonical initialization installs these defaults directly; existing
+databases receive them through the baseline and the execution-mode migration,
+without replaying an already recorded baseline. Release SQL supplies the tag values. These columns are UTT additions to
 dbmate's native history table. None of the Bash, PowerShell or CMD wrappers writes
 the extra fields or modifies migration-history rows.
 
@@ -836,16 +905,20 @@ The adoption baseline refuses `rollback`; subsequent migrations need explicit,
 reviewed down behavior. For a deployed failure, use a reviewed forward fix or restore
 the backup rather than editing migration history or assuming every SQL change is reversible.
 
-While this initialization layout is retained, keep `uttdb/init/` at the tagged
-v0.1.0 starting point. New installations run that initialization and then the same
-complete migration sequence as an existing installation. Editing initialization to
-the latest structure and then replaying all migrations would apply changes twice.
-Neither startup nor the wrappers automatically discover a deployed UTT version from
-arbitrary schema differences.
+Initialization SQL is the canonical current implementation. Its final explicit
+history entries prevent dbmate from replaying changes already incorporated during
+installation. Upgrades execute incremental migrations only. Neither startup nor the
+wrappers infer compatibility from arbitrary schema differences. Changes to UTT-managed
+objects outside the official migration sequence are local forks; compatibility is
+not guaranteed. UTT supplies neither automatic conflict resolution nor comprehensive
+schema verification.
 
 ### Develop changes and prepare a release
 
-On `dev`, create one focused migration per database change:
+For every authorized core change, make focused edits to the canonical initialization
+definitions, create the corresponding incremental development migration, add its
+identifier explicitly to `999-schema-migrations.sql`, and validate fresh installation
+and upgrade paths. On `dev`, create a focused migration with:
 
 ```sh
 bash uttdb/migrations/dbmate.sh new dev_describe_the_change
@@ -877,12 +950,15 @@ Before squash-merging `dev` into `main`:
    records the migration. They reset at transaction end, so later development
    migrations do not inherit the previous release's tags. No extra metadata writes
    or row-update scripts are needed. Development up blocks may omit both settings.
-2. Remove the temporary development files from the release. Test the consolidated
+2. Remove the temporary development files from the release and replace their explicit
+   `999-schema-migrations.sql` entries with the consolidated release identifier and
+   its from/to tags, retaining `execution_mode = 'init'`. Test the consolidated
    migration against a disposable database at the previous tagged release, including
    representative source history and project objects that must survive.
-3. Compare the upgraded UTT structures with a fresh database initialized at v0.1.0
-and migrated through the complete release sequence. Compare definitions, owners,
-   privileges and applied identifiers; allow instance-specific accounts, research data,
+3. Compare the upgraded UTT structures with a fresh database initialized from current
+   canonical SQL, including `999-schema-migrations.sql`. Compare definitions, owners,
+   privileges and applied identifiers; history modes must be `migration` versus `init`.
+   Allow recording times, instance-specific accounts, research data,
    adapter/history objects and project configuration to differ. A successful command
    exit alone does not establish equivalent structures.
 4. Squash-merge, tag the release and realign `dev` with `main`. Production receives
