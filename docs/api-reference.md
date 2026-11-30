@@ -63,6 +63,38 @@ caller-controlled transactions: it commits each dataset and must run as a top-le
 
 ## Shared administration: utt_pkg
 
+### Migration history relation
+
+`utt_pkg.schema_migrations` is maintained by dbmate,
+created when an administrator first runs the workstation migration workflow. It is
+not a callable UTT routine. The existing DDL policy assigns `utt_admin` ownership and
+developer SELECT without shared write privileges. Administrators should use the
+wrappers rather than editing its rows. The baseline is a marker applied after the
+administrator verifies compatibility with tagged v0.1.0; it performs no automatic
+compatibility checks. Dbmate may create an empty table before recording adoption;
+only a recorded identifier indicates that the marker was applied.
+
+```sql
+SELECT version, applied_at, from_tag, to_tag
+FROM utt_pkg.schema_migrations ORDER BY version;
+```
+
+`version varchar PRIMARY KEY` is a 14-digit migration timestamp identifier, not the
+application time. `applied_at timestamptz NOT NULL DEFAULT clock_timestamp()` records
+when dbmate inserts the row. Nullable `from_tag text` and `to_tag text` record the
+Git release transition explicitly supplied by that migration. The baseline records
+`NULL` to `v0.1.0`; untagged development migrations leave both tags NULL. Tag defaults
+read transaction-local `utt.migration_from_tag`/`utt.migration_to_tag` settings and
+convert unset or empty values to NULL. No additional trigger or routine is involved.
+Dbmate itself inserts only `version`; PostgreSQL evaluates the defaults for the
+three UTT-added fields. The Bash, PowerShell and CMD wrappers do not populate or
+update any history columns. These fields are a UTT extension, not native dbmate metadata.
+Table and column comments explain these meanings in database clients.
+Migration SQL and its identifier normally share one transaction; earlier successfully
+applied migrations remain committed when a later file fails. See the
+[baseline and upgrade workflow](user-guide.md#database-baseline-and-upgrades) for
+connection settings, privileges, validation, release consolidation and recovery.
+
 ### utt_pkg.create_admin
 
 Create an individual administrator login without a sandbox.

@@ -56,6 +56,11 @@ Open [pgAdmin](http://localhost:5050) on the default port and connect to UTTDB.
 `docker compose down` stops the stack while preserving its bind-mounted data.
 Initialization SQL runs only with a fresh database directory.
 
+After initialization, explicitly [record the database baseline and apply UTT SQL
+migrations](docs/user-guide.md#database-baseline-and-upgrades) using the workstation
+wrappers in `uttdb/migrations/`. Existing v0.1.0 deployments use the same operation;
+the baseline records administrator-verified adoption without rerunning initialization.
+
 The [User Guide](docs/user-guide.md) takes you from installation through a complete
 source workflow. [example/berlin.sql](example/berlin.sql) registers, imports and
 curates public Berlin data; it downloads large datasets and can take substantial time.

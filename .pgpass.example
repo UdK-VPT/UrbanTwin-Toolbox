@@ -1,0 +1,7 @@
+# Optional PostgreSQL password file; copy to an ignored/private path.
+# Set PGPASSFILE in root .env and omit PGPASSWORD to use it with dbmate.
+# Format: hostname:port:database:username:password
+localhost:5432:uttdb:postgres:replace-with-the-password
+uttdb:5432:uttdb:postgres:replace-with-the-password
+db.example.org:5432:uttdb:alice:replace-with-the-password
+# Escape : and backslash in fields with a backslash. On Linux/macOS use chmod 600.

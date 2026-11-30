@@ -156,10 +156,18 @@ PostgreSQL so the team can understand, discuss and maintain them together.
   not normally write migration SQL or compatibility code during development.
   Create a development migration only when explicitly requested by the user;
   each request authorizes that specific change, not future migrations.
+  The authorized dbmate workflow starts at tagged v0.1.0: retain that initialization
+  baseline and put approved incremental SQL changes in `uttdb/migrations/sql/`.
+  Release upgrades must preserve research data, accepted history, accounts,
+  permissions and project objects. Never replay initialization against a deployment.
   Prefer focused edits to existing files over
   wholesale rewrites so contributor history remains readable.
 
 ## Repository and runtime
+
+- Use only the local Docker service `uttdb` for database testing. Create disposable
+  databases there as needed. Do not access or modify the live CO2OL ISLANDS deployment,
+  including read-only inspection, unless the user explicitly authorizes that access.
 
 - `compose.yml` runs UTTDB and pgAdmin. UTTDB uses the locally built
   `utt/database:local` image from `custom-db-docker-image/`, based on 3DCityDB v5.
@@ -169,9 +177,20 @@ PostgreSQL so the team can understand, discuss and maintain them together.
 - On a fresh database, `900-utt-init.sh` processes `uttdb/init/` in filename order
   after upstream PostGIS/3DCityDB initialization. Editing init SQL does not update an
   existing database.
+- Database migrations run explicitly from the workstation wrappers under
+  `uttdb/migrations/`, never during Docker startup. Both fresh and existing databases
+  adopt administrator-verified v0.1.0 and replay the same released migration sequence. Dbmate owns
+  the workflow for `utt_pkg.schema_migrations`; the existing 902 policy supplies
+  ownership and grants. This is one operational metadata table in addition to the
+  four source/curation metadata tables, not a second provenance/version subsystem.
+- Keep `uttdb/migrations/tests/` during migration-workflow development and validation;
+  remove it before squash-merging the release into `main`, after checks pass.
 - Runtime settings and credentials belong in ignored `.env`, copied from
   `.env.example`. Images, build settings, container names, internal ports, mounts and
   service modes belong in `compose.yml`.
+- Migration connection settings belong in `uttdb/migrations/.env`, copied from its
+  adjacent `.env.example`. Only when that file is absent, use root `.env` and warn
+  on stderr. Do not merge the two files or silently fall back for incomplete config.
 - Keep `uttdb/data/`, `pgadmin/data/`, `.env` files and original datasets out of Git.
   Original datasets belong in `uttdb/source-files/`, mounted read-only at
   `/source-files`, and require separate backups.

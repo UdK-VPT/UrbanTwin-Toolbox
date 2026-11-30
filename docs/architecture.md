@@ -20,6 +20,7 @@ and interoperability; UTT supplies the shared registration/acceptance convention
 - [Privilege architecture](#privilege-architecture)
 - [Maintenance responsibilities and integrity](#maintenance-responsibilities-and-integrity)
 - [Database scheduling](#database-scheduling)
+- [Database migration history](#database-migration-history)
 - [Raster limitations](#raster-limitations)
 - [Persistence, scope and limitations](#persistence-scope-and-limitations)
 - [Inspecting installed objects](#inspecting-installed-objects)
@@ -78,6 +79,11 @@ live together in `curation`, initialized by `913-curation.sql`.
 | `mirror.import` | One ingestion attempt: captured location, coverage, revision/schema evidence, validation results and status (`staged`, `accepted`, `rejected`, `failed`). Acceptance makes the record immutable. |
 | `mirror.source_columns` | Distinct immutable source-column sets needed to interpret history; imports reuse a matching `structure_version` rather than copying definitions each time. |
 | `curation.dataset_build` | Current successful dataset recipe, Git revision when supplied, actual mirror snapshot, region and completion time. Updated atomically with output tables; no build history. |
+
+Separately, dbmate maintains `utt_pkg.schema_migrations` for applied SQL migration
+identifiers. This adds one operational metadata table, bringing the total to five;
+the four source/curation metadata tables and their responsibilities are unchanged.
+Migration history is not source provenance, ingestion history or a curation build log.
 
 Registry references use immutable `row_id` values. A database-row dataset has one
 registration; an external-file dataset can have several reference versions with
@@ -245,6 +251,61 @@ with source CRS; intersecting geometries are retained whole. Curated relationshi
 have no independent temporal axis. Explicit snapshot reconstruction replaces the
 current dataset rather than creating curated history. The public current default
 is resolved after locking; internal step defaults are not the public interface.
+
+## Database migration history
+
+The tagged v0.1.0 initialization SQL remains the database starting point. Administrators
+explicitly run workstation wrappers under `uttdb/migrations/` after initialization
+and when upgrading. The tooling is outside the Docker image build context and is not
+mounted or run by database startup. No additional server service or runtime is added.
+Dbmate is downloaded from a pinned official release, checked against committed SHA256
+digests, cached outside Git and verified again on each invocation. Both wrappers
+select the same SQL directory and history table independently of the working directory.
+Connection and password/TLS settings come from `uttdb/migrations/.env`, using
+its adjacent committed template. If the local file is missing, the wrappers warn
+on stderr and select root `.env` instead; they never merge the files. Missing both
+files is an error for connection commands. Dbmate reads the chosen file natively;
+existing environment variables override its entries. The wrappers never evaluate
+the file as shell code or change the requested TLS mode.
+
+The first migration is a minimal adoption marker whose up block only enriches
+dbmate's history table. It contains no UTT installation SQL or automatic compatibility checks. Before applying it, the
+administrator verifies the database against tagged v0.1.0, including the optional
+Berlin definitions if installed. Dbmate then records that adoption decision without
+reconstructing objects or rewriting research payloads. A database whose provenance is
+uncertain needs comparison against a disposable tagged installation before adoption.
+Extension software upgrades remain independent of UTT SQL migration history.
+
+`utt_pkg.schema_migrations` is the sole applied-version record. Dbmate creates and
+maintains its `version varchar PRIMARY KEY`; the baseline adds `applied_at timestamptz`
+with an automatic insertion-time default and nullable `from_tag`/`to_tag` release
+labels. Their defaults read transaction-local settings explicitly supplied by release
+migrations; unset/empty settings produce NULL. The baseline records `NULL` to `v0.1.0`.
+Dbmate inserts only `version`; PostgreSQL evaluates the other three column defaults.
+They are a UTT customization, not built-in dbmate metadata. None of the workstation
+wrappers inserts or updates history rows, timestamps or release tags.
+No tag-parsing worker, trigger or independent current-version flag is added. The
+existing 902 event policy assigns `utt_admin` ownership and developer SELECT.
+Ordinary admins can run baseline adoption; migrations that
+change bootstrap-owned helpers or the event trigger require the bootstrap DBA.
+No public SQL wrapper or extra generic role is introduced.
+
+Migration SQL and the corresponding identifier normally commit in one transaction.
+Dbmate may create an empty tracking table before recording its first migration; an
+empty table does not mean adoption completed. The wrappers enable a PostgreSQL advisory lock for concurrent
+migration clients, strict ordering and missing-file checks, and disable automatic
+schema dumps. Ingestion and curation use their existing locking boundaries; migration
+authors must coordinate any affected operations. Accepted research history and
+instance-specific accounts/project structures must survive release upgrades.
+
+Development migrations are temporary until release consolidation. Previously released
+migrations remain immutable and available; production applies only tagged release
+files. Fresh databases initialize at v0.1.0 and replay the same release sequence, so
+they acquire the same history as upgraded databases. After consolidation, rebuild
+development databases or explicitly reconcile their temporary history; never replay
+consolidated changes blindly. The [User Guide](user-guide.md#database-baseline-and-upgrades)
+gives the operational procedure and release checks. A recorded migration cannot prove
+that nobody subsequently changed database definitions by hand.
 
 ## Privilege architecture
 

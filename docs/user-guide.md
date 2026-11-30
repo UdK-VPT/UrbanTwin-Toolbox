@@ -20,7 +20,8 @@ and create research objects in their sandboxes.
 11. [Local vector files and GeoTIFFs](#local-vector-files-and-geotiffs)
 12. [Native files without conversion](#native-files-without-conversion)
 13. [Project curation and Berlin](#project-curation-and-berlin)
-14. [Persistence, administration and troubleshooting](#persistence-administration-and-troubleshooting)
+14. [Database baseline and upgrades](#database-baseline-and-upgrades)
+15. [Persistence, administration and troubleshooting](#persistence-administration-and-troubleshooting)
 
 ## Introduction and prerequisites
 
@@ -700,6 +701,202 @@ a separate row. These relations use only entities from the same build.
 actual mirror snapshot, region and completion time. It is not an execution log or
 complete per-record provenance. Reconstruct older outputs from retained mirror history
 and SQL revisions; rebuilding replaces today's curated tables.
+
+## Database baseline and upgrades
+
+UTT SQL migrations run explicitly from an administrator's workstation or development
+environment. They do not require Docker access. The wrappers download and verify a
+pinned dbmate binary; database credentials and connection settings come from the
+`uttdb/migrations/.env`. See [migration tooling](../uttdb/migrations/README.md)
+for supported platforms and local prerequisites.
+
+### Connect and inspect migration state
+
+Use an individual login with inherited `utt_admin` privileges for baseline adoption
+and ordinary UTT schema changes. The existing DDL policy owns the history table as
+`utt_admin` and gives developers SELECT only. Changes to bootstrap-owned provisioning
+routines, the event trigger or extension objects require the bootstrap DBA; each
+future migration must state any additional privileges it needs. Being a database
+administrator in pgAdmin does not itself confer PostgreSQL privileges.
+
+Copy [uttdb/migrations/.env.example](../uttdb/migrations/.env.example) to
+`uttdb/migrations/.env` and edit its database URL and password. From the repository
+root, on Windows:
+
+```powershell
+Copy-Item uttdb/migrations/.env.example uttdb/migrations/.env
+# Edit uttdb/migrations/.env before connecting.
+.\uttdb\migrations\dbmate.cmd status
+```
+
+On Linux or macOS:
+
+```sh
+cp uttdb/migrations/.env.example uttdb/migrations/.env
+# Edit uttdb/migrations/.env before connecting.
+bash uttdb/migrations/dbmate.sh status
+```
+
+The connection file has two active settings:
+
+```dotenv
+DATABASE_URL=postgresql://postgres@localhost:5432/uttdb?sslmode=disable
+PGPASSWORD='your-database-password'
+```
+
+Use an administrator login and the address reachable from the executing machine.
+Within the devcontainer the address is `uttdb:5432`; a workstation uses the exposed
+hostname/port. The template also shows a remote connection with `sslmode=verify-full`
+and a CA file. `sslmode=disable` is for the deliberately unencrypted local connection.
+Keep the configured `.env` private; it is ignored by Git.
+
+The wrappers select `uttdb/migrations/.env` first. Only if it is absent do they use
+root `.env`, printing a warning so the selected fallback is visible. The files are
+not merged: incomplete local configuration must be corrected in that file. When
+neither file exists, `status`, `migrate` and `rollback` stop with setup instructions.
+Version/help commands and creating a new migration do not require a connection file.
+Existing process environment variables retain their normal precedence, but no shell
+credential setup is needed for the file-based workflow. The wrappers do not infer
+connections from psql service selection or change the configured TLS mode.
+
+Commands work from any directory when invoked with the wrapper's path. `status`
+shows applied and pending filenames without baselining the database; `status --exit-code`
+returns nonzero when migrations remain pending. Missing applied migration files are
+an error: use the matching release checkout, or rebuild a development database whose
+temporary history was consolidated.
+
+### Adopt the v0.1.0 baseline
+
+The tagged `v0.1.0` SQL is the starting point for this workflow. Existing v0.1.0
+deployments and fresh installations both adopt that baseline after initialization.
+Before the first `migrate`, the administrator must verify that the target database
+matches the tagged release. Check the deployment revision and any subsequent manual
+DDL. If its state is uncertain, compare the fixed UTT tables, routines, ownership and
+privileges with a disposable database initialized from tagged `uttdb/init/` SQL.
+Registered source/history objects, accounts and research/project objects may differ;
+they are not part of the fixed baseline definitions. Verify optional Berlin objects
+only if that component is installed. Resolve unexplained differences before adoption.
+
+After that verification, run:
+
+```sh
+bash uttdb/migrations/dbmate.sh migrate
+bash uttdb/migrations/dbmate.sh status --exit-code
+```
+
+On Windows use `.\uttdb\migrations\dbmate.cmd migrate`, followed by `status --exit-code`.
+The launcher selects `RemoteSigned` only for its PowerShell process; no separate
+execution-policy command or saved policy change is needed. Organization Group Policy
+still takes precedence.
+The first migration, `20261111000000_baseline_v0-1-0.sql`, is an adoption marker with
+an up block that only adds explanatory metadata to dbmate's history table. It contains
+no UTT installation or compatibility-check SQL: dbmate records the administrator's verified baseline decision. It neither
+initializes an empty database nor repairs incompatible definitions. Existing source
+history, accounts and project objects are retained. Dbmate creates its history table
+and records the identifier; an empty tracking table alone does not indicate adoption.
+Subsequent pending migrations, if present, also run in the same `migrate` invocation.
+
+Inspect installed identifiers using ordinary read-only SQL:
+
+```sql
+SELECT version, applied_at, from_tag, to_tag
+FROM utt_pkg.schema_migrations
+ORDER BY version;
+```
+
+Identifiers use `YYYYMMDDHHMMSS`; they are migration identities, not semantic version
+numbers or source snapshot times. `applied_at` is the time dbmate records the migration,
+not the database's original installation date. `from_tag` and `to_tag` describe an
+explicit release transition; the baseline has `NULL` and `v0.1.0` respectively.
+Untagged development migrations leave both tags NULL. Table/column comments provide
+these explanations in database clients; wrapper `status` also shows the filenames.
+There is no independently maintained UTT version flag or version function. Migration
+history records completed operations; it does not continuously detect later manual DDL.
+
+Dbmate inserts only `version`. PostgreSQL populates `applied_at` using its
+`clock_timestamp()` column default, and `from_tag`/`to_tag` using defaults that read
+the migration's transaction-local tag settings. The baseline installs these defaults;
+release migration SQL supplies the tag values. These columns are UTT additions to
+dbmate's native history table. None of the Bash, PowerShell or CMD wrappers writes
+the extra fields or modifies migration-history rows.
+
+### Apply updates
+
+Select a tagged release checkout for a deployed database, inspect `status`, and read
+the pending SQL and required privileges. Back up the database and separately retained
+source files before upgrading. Coordinate ingestion, curation and scheduled jobs as
+required by the migration; dbmate's advisory lock serializes migration clients only.
+Run `migrate`, then `status --exit-code` and the release's documented checks.
+
+By default each migration and its history entry commit together. A failing migration
+rolls back its SQL and remains pending; earlier completed migrations stay committed.
+Fix the cause before retrying. Do not add internal `COMMIT`, `transaction:false` or
+multiple independently committed sections without reviewing the recovery behavior.
+The adoption baseline refuses `rollback`; subsequent migrations need explicit,
+reviewed down behavior. For a deployed failure, use a reviewed forward fix or restore
+the backup rather than editing migration history or assuming every SQL change is reversible.
+
+While this initialization layout is retained, keep `uttdb/init/` at the tagged
+v0.1.0 starting point. New installations run that initialization and then the same
+complete migration sequence as an existing installation. Editing initialization to
+the latest structure and then replaying all migrations would apply changes twice.
+Neither startup nor the wrappers automatically discover a deployed UTT version from
+arbitrary schema differences.
+
+### Develop changes and prepare a release
+
+On `dev`, create one focused migration per database change:
+
+```sh
+bash uttdb/migrations/dbmate.sh new dev_describe_the_change
+```
+
+Dbmate supplies a UTC timestamp. Use a unique 14-digit prefix, followed by the
+descriptive name, for example `<timestamp>_dev_fix_identifier_length.sql`. The wrappers
+reject invalid filenames and duplicate identifiers. Implement changes in the up block;
+give the down block tested rollback SQL or an explicit exception when reversal is
+unsupported. Preserve existing project data, accepted history, accounts, permissions
+and project objects. Do not modify unrelated initialization code or deploy development
+migrations to production. Apply and test against a disposable database first.
+
+Before squash-merging `dev` into `main`:
+
+1. Keep all previously released migrations unchanged. Consolidate only the new
+   development files into one `<timestamp>_update_v0-1-0_to_v0-1-1.sql` (or the
+   corresponding tag-to-tag transition), ordered after the last released migration.
+   Include the transition explicitly at the start of its up block:
+
+   ```sql
+   -- migrate:up
+   SET LOCAL utt.migration_from_tag = 'v0.1.0';
+   SET LOCAL utt.migration_to_tag = 'v0.1.1';
+   -- The release's SQL changes follow here.
+   ```
+
+   The history-column defaults read these transaction-local values when dbmate
+   records the migration. They reset at transaction end, so later development
+   migrations do not inherit the previous release's tags. No extra metadata writes
+   or row-update scripts are needed. Development up blocks may omit both settings.
+2. Remove the temporary development files from the release. Test the consolidated
+   migration against a disposable database at the previous tagged release, including
+   representative source history and project objects that must survive.
+3. Compare the upgraded UTT structures with a fresh database initialized at v0.1.0
+and migrated through the complete release sequence. Compare definitions, owners,
+   privileges and applied identifiers; allow instance-specific accounts, research data,
+   adapter/history objects and project configuration to differ. A successful command
+   exit alone does not establish equivalent structures.
+4. Squash-merge, tag the release and realign `dev` with `main`. Production receives
+   only the tagged files; released SQL and identifiers are immutable and retained for
+   upgrades across multiple releases.
+5. Rebuild the development database with the release sequence before further work.
+   If retaining it is essential, explicitly review and reconcile its already-applied
+   changes and temporary identifiers in development only. Merely deleting files or
+   running the consolidated SQL again can reapply changes. The wrappers intentionally
+   reject histories whose applied files have disappeared.
+
+PostgreSQL, PostGIS, other extensions and container/image upgrades remain separate
+operations. Test commands and platform prerequisites are documented beside the
+[migration wrappers](../uttdb/migrations/README.md#integration-checks).
 
 ## Persistence, administration and troubleshooting
 
