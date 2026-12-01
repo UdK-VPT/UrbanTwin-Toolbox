@@ -1,13 +1,14 @@
 # API Reference
 
-This reference covers UTT-owned database routines in the current initialization SQL, not upstream
+This reference covers UTT-owned database routines in the canonical initialization SQL, not upstream
 PostgreSQL, PostGIS or 3DCityDB APIs. The public interfaces below are administrative workflow
 entries; read interfaces are ordinary SQL relations rather than extra reader functions. Internal
 routines appear separately, even where an administrator has execution rights. The optional
 `curation` schema requires 913.
 
-Signatures below preserve parameter names, modes, types and default expressions from files 902, 903
-and 913. `FUNCTION` and `PROCEDURE` identify the declaration kind; invoke functions with `SELECT`
+Signatures below preserve parameter names, modes, types and default expressions from canonical files 902, 903
+and 913. Existing v0.1.0 databases need the v0.1.1 upgrade before using the registration
+overloads; current fresh initialization already includes them. `FUNCTION` and `PROCEDURE` identify the declaration kind; invoke functions with `SELECT`
 and procedures with `CALL`, not by executing these signature blocks as DDL. SQL examples assume
 their named sources/files exist and that the preceding workflow prerequisites have been completed.
 
@@ -24,6 +25,7 @@ their named sources/files exist and that the preceding workflow prerequisites ha
 - [curation.curation_berlin_source](#curationcuration_berlin_source) — internal
 - [mirror.accept_layer](#mirroraccept_layer) — public administration entry
 - [mirror.file_evidence](#mirrorfile_evidence) — internal
+- [mirror.identifier_name](#mirroridentifier_name) — internal
 - [mirror.layer_extent](#mirrorlayer_extent) — internal
 - [mirror.object_base](#mirrorobject_base) — internal
 - [mirror.protect_history](#mirrorprotect_history) — internal
@@ -31,6 +33,7 @@ their named sources/files exist and that the preceding workflow prerequisites ha
 - [mirror.read_geotiff](#mirrorread_geotiff) — internal
 - [mirror.register_external_file](#mirrorregister_external_file) — public administration entry
 - [mirror.register_file_source](#mirrorregister_file_source) — public administration entry
+- [mirror.register_foreign_layer](#mirrorregister_foreign_layer) — administrator adapter-registration entry
 - [mirror.register_wfs_source](#mirrorregister_wfs_source) — public administration entry
 - [mirror.reject_layer](#mirrorreject_layer) — public administration entry
 - [mirror.store_layer](#mirrorstore_layer) — public administration entry
@@ -62,6 +65,43 @@ caller-controlled transactions: it commits each dataset and must run as a top-le
 `BEGIN/COMMIT`.
 
 ## Shared administration: utt_pkg
+
+### Migration history relation
+
+`utt_pkg.schema_migrations` is created and explicitly seeded by final initialization
+file `999-schema-migrations.sql` on fresh installations. On existing v0.1.0 databases,
+dbmate creates the table and the adoption baseline adds UTT metadata; a subsequent
+incremental migration adds `execution_mode`, including when the baseline was already
+recorded. It is
+not a callable UTT routine. The existing DDL policy assigns `utt_admin` ownership and
+developer SELECT without shared write privileges. Administrators should use the
+wrappers rather than editing its rows. The baseline is a marker applied after the
+administrator verifies compatibility with tagged v0.1.0; it performs no automatic
+compatibility checks. Dbmate may create an empty table before recording adoption;
+only a recorded identifier indicates that the marker was applied.
+
+```sql
+SELECT version, applied_at, from_tag, to_tag, execution_mode
+FROM utt_pkg.schema_migrations ORDER BY version;
+```
+
+`version varchar PRIMARY KEY` is a 14-digit migration timestamp identifier, not the
+application time. `applied_at timestamptz NOT NULL DEFAULT clock_timestamp()` records
+when initialization or dbmate inserts the row. Nullable `from_tag text` and `to_tag text` record the
+Git release transition explicitly supplied by that migration. The baseline records
+`NULL` to `v0.1.0`; untagged development migrations leave both tags NULL. Tag defaults
+read transaction-local `utt.migration_from_tag`/`utt.migration_to_tag` settings and
+convert unset or empty values to NULL. No additional trigger or routine is involved.
+Dbmate itself inserts only `version`; PostgreSQL evaluates the defaults for the
+four UTT-added fields. `execution_mode text NOT NULL DEFAULT 'migration'` is
+constrained to `init` or `migration`: explicit initialization entries use `init`,
+while dbmate execution and pre-existing recorded migrations use `migration`. The Bash, PowerShell and CMD wrappers do not populate or
+update any history columns. These fields are a UTT extension, not native dbmate metadata.
+Table and column comments explain these meanings in database clients.
+Migration SQL and its identifier normally share one transaction; earlier successfully
+applied migrations remain committed when a later file fails. See the
+[baseline and upgrade workflow](user-guide.md#database-baseline-and-upgrades) for
+connection settings, privileges, validation, release consolidation and recovery.
 
 ### utt_pkg.create_admin
 
@@ -184,10 +224,18 @@ Discover and register every advertised layer of a WFS source.
 FUNCTION mirror.register_wfs_source(p_server_name text,
   p_wfs_url text)
 RETURNS SETOF regclass
+
+FUNCTION mirror.register_wfs_source(p_server_name text,
+  p_wfs_url text, prepared_tables regclass[])
+RETURNS SETOF regclass
 ```
 
 **Parameters.** `p_server_name` supplies the source/foreign-server name; `p_wfs_url` supplies the
 WFS endpoint. Neither has a default. These exact parameter names matter for named calls.
+The original overload delegates with an empty prepared array. In the three-argument
+overload, `prepared_tables` is required, non-NULL, one-dimensional, and contains
+distinct non-NULL foreign-table references. Each binds a distinct advertised layer
+on the same read-only `ogr_fdw` server. Original `layer` options are compared as text.
 
 **Result.** `SETOF regclass`: the created source foreign-table names.
 
@@ -202,8 +250,14 @@ collects advertised revision dates and geographic bounds when available. No acce
 
 **Validation and limitations.** Repeated registration is not refresh. Invalid names, collisions,
 metadata HTTP/XML errors and layer matching errors roll back the complete call, including newly
-created server. Bases are readable normalized source/layer words, unique and at most 48 bytes; no
-truncation/hashes. HTTP helper settings use 30-second request and 10-second connection timeouts.
+created server. Fitting existing naming candidates are preserved; overlong new
+candidates omit the layer namespace physically and shorten at word boundaries to
+48 bytes. No hashes/counters are allocated; overlapping four-relation families fail.
+Prepared table names, without an optional `_source` suffix, supply explicit lowercase
+physical aliases. Ordinary layers still use upstream discovery; prepared layers are
+excluded before generated DDL. A raw layer name over 63 bytes needs a prepared adapter.
+The call verifies coverage of every advertised layer and removes its discovery schema.
+HTTP helper settings use 30-second request and 10-second connection timeouts.
 Missing metadata stays NULL, and advertised revision is not accepted-data evidence.
 
 ```sql
@@ -220,11 +274,22 @@ Register local vector layers through OGR, or a self-contained GeoTIFF through th
 FUNCTION mirror.register_file_source(source_name text, file_path text,
   driver text DEFAULT NULL, open_options text DEFAULT NULL)
 RETURNS SETOF regclass
+
+FUNCTION mirror.register_file_source(source_name text, file_path text,
+  driver text, open_options text, prepared_tables regclass[])
+RETURNS SETOF regclass
 ```
 
 **Parameters.** `source_name` is the logical source/server name; `file_path` is a database-visible
 path below `/source-files`. `driver` defaults to NULL for detection; `open_options` defaults to NULL
 and passes driver-specific vector options.
+The five-argument overload has no defaults and accepts a distinct non-NULL adapter
+array. An existing server is allowed for prepared tables only when its read-only
+datasource, supplied driver and supplied open-options match. The prepared layers
+are excluded from OGR's generated DDL and finalized with the discovered layers.
+Prepared raw file-layer names over 63 bytes use direct `register_foreign_layer`
+instead; the file importer cannot safely express those names in an `EXCEPT` list.
+GeoTIFF rejects nonempty prepared arrays and retains its original limits and tile key.
 
 **Result.** `SETOF regclass`: source foreign tables for vectors or the raster source view.
 
@@ -248,6 +313,61 @@ storage.
 SELECT * FROM mirror.register_file_source(
   'buildings', '/source-files/buildings.gpkg');
 SELECT * FROM mirror.register_file_source('heat', '/source-files/heat.tif');
+```
+
+### mirror.register_foreign_layer
+
+Register one explicitly prepared OGR layer, or finalize discovery on behalf of
+`register_wfs_source` and vector `register_file_source`.
+
+```sql
+FUNCTION mirror.register_foreign_layer(
+  source_name text, layer_name text, foreign_table regclass,
+  source_type text, source_url text, table_base text DEFAULT NULL,
+  import_scope text DEFAULT 'layer', title text DEFAULT NULL,
+  description text DEFAULT NULL, fees text DEFAULT NULL,
+  access_constraints text[] DEFAULT NULL, source_revision_at timestamptz DEFAULT NULL,
+  extent geometry DEFAULT NULL)
+RETURNS regclass
+```
+
+**Caller and parameters.** Administrator with ownership of the prepared adapter,
+source-server access, CREATE on the destination schema and registry-write privileges.
+`source_name` must equal the foreign-server name; `layer_name` must exactly equal
+its native `layer` option. `source_type` is `wfs` or `file`; the server datasource
+must equal `WFS:` plus the supplied HTTP(S) URL, or the supplied `/source-files/`
+path respectively. Both logical identities and the URL/path must be nonblank.
+`foreign_table` must be an `ogr_fdw` foreign table on an explicitly read-only server,
+with no table-level write override. The caller must prepare its complete intended
+schema; this routine checks catalogue bindings, not remote field completeness.
+
+**Defaults and metadata.** A NULL `table_base` selects `object_base`; an explicit
+alias must contain 1–48 lowercase ASCII letters/digits/underscores, start with a
+letter/digit, and permit the fixed history-name budgets. Metadata arguments preserve
+the supplied wording; this helper does not fetch service descriptions/revisions.
+For WFS, prefer the prepared-table overload of `register_wfs_source` to collect
+published metadata automatically. `import_scope` is `layer` or `source`; `extent`
+is an optional geometry stored under the registry's EPSG:4326 typmod.
+
+**Effects, validation and result.** Serializes finalization with a registry
+`SHARE ROW EXCLUSIVE` lock held until caller transaction end. Rejects existing
+logical identities, reused adapters, overlapping current/source/staging/stored
+families and occupied mirror relations. It gives reserved source attributes
+`row_id`, `utt_txn`, `import_id`, `utt_key` explicit `source_` aliases using native
+`column_name` options, failing if those aliases already exist. Integer `fid` is
+reserved by OGR: mapping an original integer property requires another local name,
+such as `source_fid`; a misleading integer `fid OPTIONS(column_name ...)` is rejected.
+Columns at 60–63 bytes require an explicit native `column_name` mapping and preferably
+a short local alias: UTF-8 truncation can otherwise leave a plausible shortened name.
+The helper renames/moves the adapter into `mirror`, inserts the registration and
+returns its `regclass`. No source rows are ingested and no internal commit occurs;
+all changes, including renames, roll back on error. It never repurposes an existing
+registration or silently chooses another numeric/hash name.
+
+```sql
+SELECT mirror.register_foreign_layer(
+  'roads', 'roads', 'scratch.roads_source'::regclass,
+  'file', '/source-files/roads.gpkg', table_base => 'research_roads');
 ```
 
 ### mirror.register_external_file
@@ -302,6 +422,14 @@ row sources.
 
 **Result.** `void`. Inspect import status and diagnostics; a successful SQL statement may have
 recorded a failed or staged attempt.
+
+Captured column definitions include nullable `source_column_name`, taken from native
+foreign-column options when present or the known adapter field name. Generated OGR
+integer FID, unmapped views and pre-migration historical evidence use NULL. The
+mapping participates in structure-set comparison/reuse alongside names, order,
+types/modifiers, collation and comments. Older rows are not backfilled; the first
+new capture after an upgrade may establish new definition evidence even if data
+values are identical. Stable keys continue to name exposed PostgreSQL columns.
 
 **Caller and preconditions.** Administrator; active current/unaccepted registration, no pending
 staged import. Row ingestion needs explicitly configured ordered nonspatial stable keys. Every row
@@ -735,9 +863,27 @@ RETURNS text
 
 `source_name` is required; optional `layer_name` defaults to NULL. Returns normalized lowercase
 readable `text` with punctuation replaced by underscores and edge underscores removed. Rejects
-NULL/blank source names, empty normalized results and bases over 48 bytes. Does not write or resolve
-collisions; registry/catalogue checks do that. Example: `SELECT
+NULL/blank source names and empty normalized results. A fitting legacy candidate
+is retained; otherwise the physical candidate omits the layer namespace and shortens
+at word boundaries to at most 48 bytes. An unsplittable overlong word needs an
+explicit shorter alias. Does not write or allocate collision suffixes; registration
+checks catalogue and registered families. Original identities are not modified. Example: `SELECT
 mirror.object_base('berlin_alkis','alkis:land');`.
+
+### mirror.identifier_name
+
+```sql
+FUNCTION mirror.identifier_name(original_name text, byte_limit integer)
+RETURNS text
+```
+
+**Caller.** `object_base`, registration validation and `accept_layer` history DDL.
+Both parameters are required. Immutable, invoker security, `search_path=pg_catalog`;
+normalizes generated names to lowercase ASCII words, replaces other characters
+with underscores and shortens at word boundaries within a 1–63-byte budget. Returns
+text; rejects NULL input, invalid budgets, empty results and an unsplittable overlong
+first word. No writes, allocation, hashes or counters. Existing physical source
+columns are not globally normalized. Example: `SELECT mirror.identifier_name('roads geometry',48);`.
 
 ### mirror.protect_history
 
@@ -766,7 +912,7 @@ RETURNS trigger
 `mirror.source_columns`.
 
 No SQL arguments; returns `trigger` with allowed NEW/OLD row. Rejects truncation, accepted-import
-rewrites/deletion, column-definition rewrites and referenced registry identity/accepted-file
+rewrites/deletion, column-definition rewrites and registry identity/physical-base/accepted-file
 evidence changes; permits controlled closures, summaries and retirement. Uses native row output to
 avoid GeoJSON conversion. Fires within the triggering statement and aborts invalid writes. Example
 rejected operation: `UPDATE mirror.import SET data_revision_at=now() WHERE status='accepted';`.

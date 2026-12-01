@@ -20,6 +20,7 @@ and interoperability; UTT supplies the shared registration/acceptance convention
 - [Privilege architecture](#privilege-architecture)
 - [Maintenance responsibilities and integrity](#maintenance-responsibilities-and-integrity)
 - [Database scheduling](#database-scheduling)
+- [Database migration history](#database-migration-history)
 - [Raster limitations](#raster-limitations)
 - [Persistence, scope and limitations](#persistence-scope-and-limitations)
 - [Inspecting installed objects](#inspecting-installed-objects)
@@ -60,7 +61,8 @@ external ingestion worker. The local image builds pinned OGR and HTTP extensions
 on the digest-pinned upstream database image. The sourced `900-utt-init.sh` hook
 processes mounted initialization files after upstream setup. 901 creates extensions
 and core namespaces; 902 establishes privileges; 903 implements mirror; 913 creates
-the optional Berlin project. Core 901–903 operate without any curation objects.
+the optional Berlin project; 999 explicitly records incorporated migration identifiers.
+Core 901–903 and 999 operate without any curation objects.
 The dependency is one-way: curation reads accepted mirror state; mirror never calls
 project procedures or acquires project advisory locks.
 
@@ -79,9 +81,55 @@ live together in `curation`, initialized by `913-curation.sql`.
 | `mirror.source_columns` | Distinct immutable source-column sets needed to interpret history; imports reuse a matching `structure_version` rather than copying definitions each time. |
 | `curation.dataset_build` | Current successful dataset recipe, Git revision when supplied, actual mirror snapshot, region and completion time. Updated atomically with output tables; no build history. |
 
+Separately, dbmate maintains `utt_pkg.schema_migrations` for applied SQL migration
+identifiers. This adds one operational metadata table, bringing the total to five;
+the four source/curation metadata tables and their responsibilities are unchanged.
+Migration history is not source provenance, ingestion history or a curation build log.
+
 Registry references use immutable `row_id` values. A database-row dataset has one
 registration; an external-file dataset can have several reference versions with
 the same logical identity. Retirement leaves referenced history available.
+
+Logical identity is separate from physical naming. `layer_name` keeps the exact
+remote name while `table_base` is a persisted, immutable PostgreSQL alias. For new
+registrations, fitting legacy candidates are retained; longer candidates first omit
+the layer namespace physically, then shorten at word boundaries to 48 bytes. A
+shared naming primitive checks explicit byte budgets for generated names. Fixed
+history sequence, constraint and key-index names retain the full registered base
+with readable suffixes of at most 12 bytes; shortening the base again would discard
+distinguishing layer words or years. Spatial index names also account for their
+source column. Naming never allocates hashes or counters. A
+collision requires an explicit meaningful prepared-adapter name, and registration
+checks the whole current/source/staging/stored family, including names reserved by
+registrations whose history tables have not yet been created. Existing object names
+are not rewritten during an upgrade.
+
+Ordinary OGR discovery remains upstream. Prepared foreign tables provide a narrow
+exception path when generated DDL would contain duplicate names or raw layer names
+that PostgreSQL cannot represent. WFS registration validates their server/layer
+bindings against capabilities, excludes them before import, and finalizes them with
+all normally discovered layers. One invoker-security `register_foreign_layer` helper
+checks read-only datasource/catalogue bindings, aliases reserved history attributes
+through native foreign-column options, moves the adapter and inserts the registry
+row. It does not independently read/parse the remote schema or certify omitted
+fields. Its registry table lock serializes finalization; the lock remains held
+until the registration transaction ends. No adapter configuration registry is added.
+
+Schema evidence gains one nullable `source_column_name` in the existing
+`mirror.source_columns`, without changing the table inventory. It records native
+column mappings separately from exposed `column_name`, and participates in complete
+definition-set reuse. Existing evidence remains immutable and NULL where unknown;
+new captures may therefore establish a new structure version after upgrading even
+when values are unchanged. Generated OGR integer FID and unmapped views also use
+NULL, rather than inventing an original field name. Adapter aliases do not change
+the stable-key interface: configured keys still name exposed columns.
+
+OGR's synthetic integer `fid` is special to that adapter; source attributes use
+an explicit distinct name such as `source_fid`. A published `gml_id` is not globally
+reserved. The WFS option `EXPOSE_GML_ID=NO` resolves the demonstrated heights collision
+by retaining the published property and omitting the separate XML identifier; that
+loss is a source-specific choice and is never enabled globally. GDAL and ogr_fdw
+remain unmodified dependencies; no custom generic WFS schema parser is introduced.
 
 Each database-row dataset has these objects, using a unique registry-controlled base:
 
@@ -245,6 +293,73 @@ with source CRS; intersecting geometries are retained whole. Curated relationshi
 have no independent temporal axis. Explicit snapshot reconstruction replaces the
 current dataset rather than creating curated history. The public current default
 is resolved after locking; internal step defaults are not the public interface.
+
+## Database migration history
+
+The SQL under `uttdb/init/` is the canonical current implementation. Final file
+`999-schema-migrations.sql` explicitly creates the history table and inserts the
+identifiers already incorporated into fresh initialization. Those changes are not
+replayed. Administrators run workstation wrappers under `uttdb/migrations/` when
+upgrading existing installations. The tooling is outside the Docker image build context and is not
+mounted or run by database startup. No additional server service or runtime is added.
+Dbmate is downloaded from a pinned official release, checked against committed SHA256
+digests, cached outside Git and verified again on each invocation. Both wrappers
+select the same SQL directory and history table independently of the working directory.
+Connection and password/TLS settings come from `uttdb/migrations/.env`, using
+its adjacent committed template. If the local file is missing, the wrappers warn
+on stderr and select root `.env` instead; they never merge the files. Missing both
+files is an error for connection commands. Dbmate reads the chosen file natively;
+existing environment variables override its entries. The wrappers never evaluate
+the file as shell code or change the requested TLS mode.
+
+The first migration is a minimal adoption marker whose up block only enriches
+dbmate's history table. It contains no UTT installation SQL or automatic compatibility checks. Before applying it, the
+administrator verifies the database against tagged v0.1.0, including the optional
+Berlin definitions if installed. Dbmate then records that adoption decision without
+reconstructing objects or rewriting research payloads. A database whose provenance is
+uncertain needs comparison against a disposable tagged installation before adoption.
+Extension software upgrades remain independent of UTT SQL migration history.
+
+`utt_pkg.schema_migrations` is the sole implementation-history record. Fresh init
+creates `version varchar PRIMARY KEY`, insertion-time `applied_at timestamptz`, nullable
+`from_tag`/`to_tag` release labels and `execution_mode text NOT NULL DEFAULT 'migration'`
+constrained to `init` or `migration`. Explicit init inserts use `init`. Existing
+v0.1.0 databases acquire the timestamp/tag fields through baseline adoption; a later
+migration adds execution mode, classifying existing entries as `migration` without
+rerunning an already recorded baseline. Tag defaults read transaction-local settings
+explicitly supplied by release migrations; unset/empty settings produce NULL.
+The baseline records `NULL` to `v0.1.0`.
+Dbmate inserts only `version`; PostgreSQL evaluates the other four column defaults.
+They are a UTT customization, not built-in dbmate metadata. None of the workstation
+wrappers inserts or updates history rows, timestamps or release tags.
+No tag-parsing worker, trigger or independent current-version flag is added. The
+existing 902 event policy assigns `utt_admin` ownership and developer SELECT.
+Ordinary admins can run baseline adoption; migrations that
+change bootstrap-owned helpers or the event trigger require the bootstrap DBA.
+No public SQL wrapper or extra generic role is introduced.
+
+Migration SQL and the corresponding identifier normally commit in one transaction.
+Dbmate may create an empty tracking table before recording its first migration; an
+empty table does not mean adoption completed. The wrappers enable a PostgreSQL advisory lock for concurrent
+migration clients, strict ordering and missing-file checks, and disable automatic
+schema dumps. Ingestion and curation use their existing locking boundaries; migration
+authors must coordinate any affected operations. Accepted research history and
+instance-specific accounts/project structures must survive release upgrades.
+
+Development migrations are temporary until release consolidation. Previously released
+migrations remain immutable and available; production applies only tagged release
+files. Every authorized core change updates canonical init definitions, adds its
+incremental development migration and explicitly registers that identifier in 999.
+Validate both installation paths. On consolidation, replace temporary 999 entries
+with the release-to-release migration identifier and release tags. Fresh and upgraded
+databases have equivalent core definitions and identifiers, while execution modes
+and recording times differ. After consolidation, rebuild
+development databases or explicitly reconcile their temporary history; never replay
+consolidated changes blindly. The [User Guide](user-guide.md#database-baseline-and-upgrades)
+gives the operational procedure and release checks. A recorded migration cannot prove
+that nobody subsequently changed database definitions by hand. Arbitrary changes
+to managed objects outside the official sequence are local forks with no guaranteed
+compatibility; there is no automatic conflict resolution or comprehensive schema verification.
 
 ## Privilege architecture
 

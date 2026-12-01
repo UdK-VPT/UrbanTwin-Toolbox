@@ -29,6 +29,10 @@ retirement, individual administrator accounts and developer sandboxes. Included 
 provides opt-in database scheduling with shared read-only job visibility; no jobs are
 created by default.
 
+UTT preserves remote layer names while
+supporting shorter physical names and prepared read-only OGR adapters for exceptional
+name collisions. Existing registered names and accepted history remain in place.
+
 Optional Berlin curation builds six entity tables and three spatial relationship
 tables from one accepted mirror snapshot. It is a project-specific demonstration,
 with regression checks and a reported successful full-scale run using Berlin data;
@@ -55,6 +59,12 @@ In PowerShell use `Copy-Item .env.example .env` for the copy step.
 Open [pgAdmin](http://localhost:5050) on the default port and connect to UTTDB.
 `docker compose down` stops the stack while preserving its bind-mounted data.
 Initialization SQL runs only with a fresh database directory.
+
+Fresh initialization installs the current implementation and records incorporated
+migration identifiers in `999-schema-migrations.sql`; dbmate has nothing to replay.
+For existing deployments, [adopt the verified v0.1.0 baseline and apply incremental
+upgrades](docs/user-guide.md#database-baseline-and-upgrades) using the workstation
+wrappers in `uttdb/migrations/`. Never rerun initialization against an existing deployment.
 
 The [User Guide](docs/user-guide.md) takes you from installation through a complete
 source workflow. [example/berlin.sql](example/berlin.sql) registers, imports and
