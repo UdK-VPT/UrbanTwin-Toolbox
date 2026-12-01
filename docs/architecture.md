@@ -94,8 +94,11 @@ Logical identity is separate from physical naming. `layer_name` keeps the exact
 remote name while `table_base` is a persisted, immutable PostgreSQL alias. For new
 registrations, fitting legacy candidates are retained; longer candidates first omit
 the layer namespace physically, then shorten at word boundaries to 48 bytes. A
-shared naming primitive checks explicit byte budgets for generated objects, including
-history sequences/constraints/indexes. It never allocates hashes or counters. A
+shared naming primitive checks explicit byte budgets for generated names. Fixed
+history sequence, constraint and key-index names retain the full registered base
+with readable suffixes of at most 12 bytes; shortening the base again would discard
+distinguishing layer words or years. Spatial index names also account for their
+source column. Naming never allocates hashes or counters. A
 collision requires an explicit meaningful prepared-adapter name, and registration
 checks the whole current/source/staging/stored family, including names reserved by
 registrations whose history tables have not yet been created. Existing object names

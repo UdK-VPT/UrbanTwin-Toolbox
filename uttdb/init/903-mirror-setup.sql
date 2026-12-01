@@ -1127,15 +1127,15 @@ BEGIN
         ADD CONSTRAINT %I CHECK(NOT isempty(utt_txn) AND NOT lower_inf(utt_txn) AND isfinite(lower(utt_txn))
           AND lower_inc(utt_txn) AND NOT upper_inc(utt_txn) AND (upper_inf(utt_txn) OR isfinite(upper(utt_txn)))),
         ADD CONSTRAINT %I EXCLUDE USING gist(utt_key WITH =,utt_txn WITH &&)',entry.stored_table,
-        mirror.identifier_name(entry.table_base,39)||'_history_row_id_sequence',
-        mirror.identifier_name(entry.table_base,46)||'_history_identity',
-        mirror.identifier_name(entry.table_base,43)||'_history_import_link',
-        mirror.identifier_name(entry.table_base,43)||'_history_system_time',
-        mirror.identifier_name(entry.table_base,46)||'_history_key_time');
+        entry.table_base||'_row_id_seq',
+        entry.table_base||'_identity',
+        entry.table_base||'_import_link',
+        entry.table_base||'_system_time',
+        entry.table_base||'_key_time');
       EXECUTE format('CREATE TRIGGER protect_history BEFORE INSERT OR UPDATE OR DELETE ON mirror.%I FOR EACH ROW EXECUTE FUNCTION mirror.protect_history(%L)',entry.stored_table,entry.row_id::text);
       EXECUTE format('CREATE TRIGGER protect_history_truncate BEFORE TRUNCATE ON mirror.%I EXECUTE FUNCTION mirror.protect_history()',entry.stored_table);
       EXECUTE format('CREATE INDEX %I ON mirror.%I(utt_key) WHERE upper_inf(utt_txn)',
-        mirror.identifier_name(entry.table_base,37)||'_history_current_key_index',entry.stored_table);
+        entry.table_base||'_current_key',entry.stored_table);
       history_oid := to_regclass(format('mirror.%I',entry.stored_table));
     ELSE
       EXECUTE format('LOCK TABLE %s IN SHARE ROW EXCLUSIVE MODE',history_oid::regclass);

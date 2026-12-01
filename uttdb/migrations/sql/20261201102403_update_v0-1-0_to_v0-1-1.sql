@@ -1,6 +1,9 @@
--- Development change for v0.1.1; tagged v0.1.0 initialization remains unchanged.
--- Adds one nullable metadata column, no tables. Existing registrations/history stay put.
+-- Upgrade the canonical UTT implementation from v0.1.0 to v0.1.1.
+-- Preserves registrations, research data, accepted history, accounts and project objects.
 -- migrate:up
+SET LOCAL utt.migration_from_tag = 'v0.1.0';
+SET LOCAL utt.migration_to_tag = 'v0.1.1';
+
 ALTER TABLE mirror.source_columns ADD COLUMN source_column_name text;
 COMMENT ON COLUMN mirror.source_columns.source_column_name IS 'Original adapter field name captured with this structure version, including native foreign-column mappings. NULL for historical unknowns, unmapped views and generated OGR integer FID. Exposed PostgreSQL name remains column_name; never infer/backfill old mappings from the current adapter.';
 
@@ -796,15 +799,15 @@ BEGIN
         ADD CONSTRAINT %I CHECK(NOT isempty(utt_txn) AND NOT lower_inf(utt_txn) AND isfinite(lower(utt_txn))
           AND lower_inc(utt_txn) AND NOT upper_inc(utt_txn) AND (upper_inf(utt_txn) OR isfinite(upper(utt_txn)))),
         ADD CONSTRAINT %I EXCLUDE USING gist(utt_key WITH =,utt_txn WITH &&)',entry.stored_table,
-        mirror.identifier_name(entry.table_base,39)||'_history_row_id_sequence',
-        mirror.identifier_name(entry.table_base,46)||'_history_identity',
-        mirror.identifier_name(entry.table_base,43)||'_history_import_link',
-        mirror.identifier_name(entry.table_base,43)||'_history_system_time',
-        mirror.identifier_name(entry.table_base,46)||'_history_key_time');
+        entry.table_base||'_row_id_seq',
+        entry.table_base||'_identity',
+        entry.table_base||'_import_link',
+        entry.table_base||'_system_time',
+        entry.table_base||'_key_time');
       EXECUTE format('CREATE TRIGGER protect_history BEFORE INSERT OR UPDATE OR DELETE ON mirror.%I FOR EACH ROW EXECUTE FUNCTION mirror.protect_history(%L)',entry.stored_table,entry.row_id::text);
       EXECUTE format('CREATE TRIGGER protect_history_truncate BEFORE TRUNCATE ON mirror.%I EXECUTE FUNCTION mirror.protect_history()',entry.stored_table);
       EXECUTE format('CREATE INDEX %I ON mirror.%I(utt_key) WHERE upper_inf(utt_txn)',
-        mirror.identifier_name(entry.table_base,37)||'_history_current_key_index',entry.stored_table);
+        entry.table_base||'_current_key',entry.stored_table);
       history_oid := to_regclass(format('mirror.%I',entry.stored_table));
     ELSE
       EXECUTE format('LOCK TABLE %s IN SHARE ROW EXCLUSIVE MODE',history_oid::regclass);
@@ -873,7 +876,15 @@ BEGIN
 END;
 $$;
 COMMENT ON FUNCTION mirror.accept_layer(text,text,boolean) IS 'DBA acceptance of cached staging without re-fetch. Revalidates captured layout, keys and raster integrity or exact native-file checksum. Closes changed and missing source versions from the full snapshot and inserts replacements at one timestamp; no-ops still record immutable imports. Manual acceptance overrides thresholds only. External-file reference versions remain in registry. Returns void; exceptions roll back publication and retain staging. Example: SELECT mirror.accept_layer(''berlin_alkis'',''alkis:bezirk''); automatic=true is reserved for validated automatic staging.';
+
+ALTER TABLE utt_pkg.schema_migrations
+  ADD COLUMN execution_mode text NOT NULL DEFAULT 'migration'
+    CHECK (execution_mode IN ('init', 'migration'));
+COMMENT ON TABLE utt_pkg.schema_migrations IS 'UTT implementation history. Fresh initialization records incorporated changes as init; dbmate records incremental execution as migration. Not automatic schema verification. Developers read only.';
+COMMENT ON COLUMN utt_pkg.schema_migrations.applied_at IS 'Time this history entry was recorded during initialization or migration, not when each incorporated change was originally developed. Rolls back with a failed transaction.';
+COMMENT ON COLUMN utt_pkg.schema_migrations.execution_mode IS 'init: changes incorporated through canonical initialization SQL; migration: executed through dbmate. Default migration lets dbmate insert only version. Existing recorded migrations retain migration mode.';
+
 -- migrate:down
 DO $$ BEGIN
-  RAISE EXCEPTION 'This identifier/adapter change preserves immutable schema evidence and cannot be reversed automatically. Restore a backup or apply a reviewed forward migration.';
+  RAISE EXCEPTION 'UTT v0.1.1 cannot be reversed automatically after recording source metadata and creating history objects. Restore a backup or apply a reviewed forward migration.';
 END $$;

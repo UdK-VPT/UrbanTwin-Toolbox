@@ -884,7 +884,7 @@ Dbmate inserts only `version`. PostgreSQL populates `applied_at` using its
 `clock_timestamp()` column default, and `from_tag`/`to_tag` using defaults that read
 the migration's transaction-local tag settings. `execution_mode` defaults to
 `migration`. Canonical initialization installs these defaults directly; existing
-databases receive them through the baseline and the execution-mode migration,
+databases receive them through the baseline and the v0.1.1 upgrade migration,
 without replaying an already recorded baseline. Release SQL supplies the tag values. These columns are UTT additions to
 dbmate's native history table. None of the Bash, PowerShell or CMD wrappers writes
 the extra fields or modifies migration-history rows.
@@ -966,9 +966,11 @@ Before squash-merging `dev` into `main`:
    upgrades across multiple releases.
 5. Rebuild the development database with the release sequence before further work.
    If retaining it is essential, explicitly review and reconcile its already-applied
-   changes and temporary identifiers in development only. Merely deleting files or
-   running the consolidated SQL again can reapply changes. The wrappers intentionally
-   reject histories whose applied files have disappeared.
+   changes and temporary identifiers. Never execute consolidated SQL again against
+   a database already containing those changes. After verifying the implementation,
+   preserve released history entries and replace only the consolidated development
+   entries atomically. Do not reconcile partial or unknown implementations. The
+   wrappers intentionally reject histories whose applied files have disappeared.
 
 PostgreSQL, PostGIS, other extensions and container/image upgrades remain separate
 operations. Test commands and platform prerequisites are documented beside the

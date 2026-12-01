@@ -75,7 +75,7 @@ Canonical implementation lives under `uttdb/init/`; migrations describe incremen
 transitions. Fresh initialization ends with `999-schema-migrations.sql`, explicitly
 creating and seeding history with mode `init`, so dbmate skips incorporated changes.
 Existing v0.1.0 installations adopt the verified baseline and execute upgrades.
-The separate execution-mode migration also handles databases whose original baseline
+The v0.1.1 upgrade also handles databases whose original baseline
 is already recorded; no applied migration must be replayed.
 
 The adoption baseline only adds history metadata: `applied_at` records insertion
@@ -107,63 +107,11 @@ the boundary between initialization, migration history and research data.
 
 ## Integration checks
 
-`tests/` is development-only. Run the checks during development and release
-validation, then remove this directory before squash-merging into `main`.
-
-For the initialization/upgrade comparison, supply standard libpq `PG*` connection
-settings for local `uttdb:5432`, unset `DATABASE_URL`, and set `UTT_TEST_TEMPLATE`
-to an empty disposable tagged-v0.1.0 reference with upstream schemas/extensions
-already installed (including pg_cron). Then run:
-
-```sh
-python3 uttdb/migrations/tests/create_identifier_fixture.py
-python3 uttdb/migrations/tests/installation_paths.py
-```
-
-The comparison creates four new `utt_migration_test_paths_*` databases and refuses
-to replace existing databases. It replays current or tagged UTT initialization after
-removing UTT objects only from those disposable clones. It compares core schema dumps,
-owners, grants and comments; verifies preserved accepted history/project data and
-permissions; checks history modes and dbmate status; and covers already-recorded
-baseline and identifier-fix migrations. It runs identifier checks on every path
-and local SQL regression fixtures under root `tests/` when available. Databases are
-retained for inspection; discard these disposable databases before repeating.
-
-Tests require Python 3, PostgreSQL 18 clients (`psql` and `pg_dump`), a populated wrapper cache, and a disposable database
-initialized from tagged `v0.1.0` with upstream schemas and extensions present. Its
-name must start with `utt_migration_test` and it must have no migration history.
-Use a login with inherited `utt_admin` privileges or the bootstrap login.
-The suite adds accepted source history and project fixtures to that database;
-discard the entire test database afterward. It never resets a research database.
-
-Supply its connection using `DATABASE_URL`, preferably with the password separately
-in `PGPASSWORD` or a PostgreSQL password file, then run from the repository root:
-
-```sh
-python3 uttdb/migrations/tests/test_workflow.py
-```
-
-On Windows use `python` instead. The suite selects the native wrapper and tests
-baseline recording, data and structure preservation, repeat runs,
-history ownership/timestamps/release tags, strict ordering, missing files, atomic failure, cache corruption,
-duplicate identifiers and refusal to roll back the adoption baseline. It copies
-tooling into a temporary directory, so test migrations never enter `sql/` here.
-It isolates the adoption baseline from later functional migrations so its ordering
-and rollback fixtures remain independent of those changes.
-
-After applying all migrations to a separate disposable local database named
-`utt_identifier_*` (or `utt_migration_test*`), run the identifier/adapter checks:
-
-```sh
-python3 uttdb/migrations/tests/create_identifier_fixture.py
-psql -X -v ON_ERROR_STOP=1 -f uttdb/migrations/tests/identifiers.sql
-```
-
-Supply psql's test-database connection separately. The SQL suite rolls back its
-fixtures; it verifies original FID values distinct from OGR FID, reserved-name
-aliases, versioned original bindings, full object-family collisions, deterministic
-shortening and explicit alias resolution, plus both file-registration paths.
-The fixture occupies only the ignored `uttdb/source-files/utt_identifier_fixture.geojson`;
-remove only that generated file after testing. Existing SQL suites in `tests/` also
-run against an empty migrated disposable database; the database-level grants must
-match 902 when preparing a database by cloning a template.
+Validate release preparation only on disposable databases in local Docker `uttdb`.
+Compare current canonical initialization with upgrade from the previous release,
+including a previously recorded baseline. For consolidation, also test the complete
+old development sequence followed by history reconciliation and refusal of partial
+or repeated reconciliation. Compare core definitions, comments, owners and grants;
+verify release tags, execution modes and no pending migrations. Research fixtures,
+accepted versions/imports, existing history object names, accounts, permissions and
+project objects must survive. Exercise identifier collisions and full-length names.

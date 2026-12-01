@@ -6,9 +6,9 @@ entries; read interfaces are ordinary SQL relations rather than extra reader fun
 routines appear separately, even where an administrator has execution rights. The optional
 `curation` schema requires 913.
 
-Signatures below preserve parameter names, modes, types and default expressions from files 902, 903
-and 913 plus `20261130130000_dev_identifier_registration.sql`. Apply the migrations
-before using the new registration overloads. `FUNCTION` and `PROCEDURE` identify the declaration kind; invoke functions with `SELECT`
+Signatures below preserve parameter names, modes, types and default expressions from canonical files 902, 903
+and 913. Existing v0.1.0 databases need the v0.1.1 upgrade before using the registration
+overloads; current fresh initialization already includes them. `FUNCTION` and `PROCEDURE` identify the declaration kind; invoke functions with `SELECT`
 and procedures with `CALL`, not by executing these signature blocks as DDL. SQL examples assume
 their named sources/files exist and that the preceding workflow prerequisites have been completed.
 

@@ -10,6 +10,34 @@ the resulting behavior and lasting decisions are documented in their proper plac
 
 ## Open items
 
+### Local backend crash during concurrent WFS capture
+
+- **Kind:** Operational investigation.
+- **Issue:** On 2026-11-30 around 19:49 UTC, local `uttdb` entered crash recovery
+  while three WFS captures/publications overlapped. An address capture first reported
+  `FileFallocate(): Interrupted system call`; container memory counters recorded no
+  OOM kill. Sequential ingestion subsequently continued successfully.
+- **Next step:** Inspect PostgreSQL/Docker logs and reproduce on disposable databases;
+  distinguish extension, storage and resource causes before changing infrastructure.
+- **Done when:** The cause and recovery behavior are understood and a tested remedy
+  or operational concurrency limit is documented.
+
+### Intermittent WFS HTTPS read failure
+
+- **Kind:** Operational investigation; not an established UTT defect.
+- **Issue:** On 2026-12-01 at 08:59:46 UTC, refresh of
+  `ua_grundwassertemperatur_2024:da_gwtemp80_2024_mess` failed with OpenSSL
+  `unexpected eof while reading`. The next capture began 5.12 seconds later;
+  configured GDAL HTTP timeout was 1,800 seconds. Previous accepted data survived.
+- **Evidence:** Unchanged retry accepted in 0.9 seconds. Another 21 read-only target
+  reads and 22 sibling-layer reads succeeded, including fresh/reused PostgreSQL
+  sessions and 6/15/65-second idle gaps. No reproducible failure established.
+- **Next step:** Capture transport-level diagnostics during a recurrence and correlate
+  server/proxy logs if available. A short upstream timeout or connection termination
+  remains a hypothesis; do not infer the cause or change retry policy from this event alone.
+- **Done when:** A reproducible case or failing transport trace identifies the cause
+  and supports a separately reviewed remedy. GDAL and ogr_fdw remain unmodified.
+
 ### Source-to-output provenance
 
 - **Kind:** Feature / scope decision.

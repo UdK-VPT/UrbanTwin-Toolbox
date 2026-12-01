@@ -92,6 +92,8 @@ PostgreSQL so the team can understand, discuss and maintain them together.
   views, routines, constraints and other database objects, including generated ones.
   Do not put hashes, opaque codes or generated numeric identifiers in object names.
   Resolve naming collisions with meaningful names or an explicit readable name.
+  Fixed history-object names must retain the full registered table base; keep their
+  suffixes short enough for PostgreSQL's 63-byte limit instead of shortening the base again.
 - For the project-schema architecture, develop and test only the default
   `curation` schema. Users may organize independent projects in meaningfully named
   schemas such as `curation_berlin` or `curation_stuttgart`, sharing core infrastructure

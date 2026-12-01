@@ -18,7 +18,5 @@ COMMENT ON COLUMN utt_pkg.schema_migrations.execution_mode IS 'init: changes inc
 
 INSERT INTO utt_pkg.schema_migrations (version, to_tag, execution_mode)
 VALUES ('20261111000000', 'v0.1.0', 'init');
-INSERT INTO utt_pkg.schema_migrations (version, execution_mode)
-VALUES ('20261130130000', 'init');
-INSERT INTO utt_pkg.schema_migrations (version, execution_mode)
-VALUES ('20261130140000', 'init');
+INSERT INTO utt_pkg.schema_migrations (version, from_tag, to_tag, execution_mode)
+VALUES ('20261201102403', 'v0.1.0', 'v0.1.1', 'init');
