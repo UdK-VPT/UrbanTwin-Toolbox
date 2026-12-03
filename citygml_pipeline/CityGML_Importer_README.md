@@ -98,8 +98,8 @@ The pipeline creates the schema and all of these objects itself on every run if 
 ### 1. Get the code and create a virtual environment
 
 ```powershell
-git clone <repository-url> CityGML_Import
-cd CityGML_Import
+git clone <repository-url> UrbanTwin-Toolbox
+cd UrbanTwin-Toolbox\citygml_pipeline
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install geopandas psycopg2-binary requests python-dotenv lxml
@@ -126,7 +126,7 @@ The metadata schema (`METADATA_SCHEMA`, default `metadata`) and its tables and v
 
 ### 4. Configuration
 
-Create `db_v5.env` in the repository folder. For the v4 path, create `db.env` with `IMPORTER_CMD` instead of `CITYDB_TOOL_CMD`.
+Create `db_v5.env` in the `citygml_pipeline` folder (copy `db_v5.env.example`). Run all commands from this folder, because the env file, `temp/` and `logs/` are resolved relative to the working directory. For the v4 path, create `db.env` with `IMPORTER_CMD` instead of `CITYDB_TOOL_CMD`.
 
 ```ini
 CITYDB_HOST=localhost
