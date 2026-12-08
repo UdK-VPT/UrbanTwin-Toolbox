@@ -38,6 +38,20 @@ the resulting behavior and lasting decisions are documented in their proper plac
 - **Done when:** A reproducible case or failing transport trace identifies the cause
   and supports a separately reviewed remedy. GDAL and ogr_fdw remain unmodified.
 
+### WFS session failure and concurrent publication deadlocks
+
+- **Kind:** Operational / locking investigation.
+- **Issue:** During the deployed 2026-12-01 replay, 17 ALKIS captures reported
+  `GDALOpen() called ... recursively`; all succeeded when retried in fresh
+  connections. The original cause remains unconfirmed. During recovery, overlapping
+  ALKIS and ownership ingestion also produced three publication deadlocks; staging
+  survived and sequential `accept_layer()` calls published all three snapshots.
+- **Next step:** Reproduce session reuse after interrupted GDAL opens and inspect
+  publication lock ordering on disposable local databases. Keep ingestion sequential
+  for now; do not patch dependencies or infer a transport cause from these messages.
+- **Done when:** Reproducible cases explain the failures and support a separately
+  reviewed remedy, with accepted history protected throughout recovery.
+
 ### Source-to-output provenance
 
 - **Kind:** Feature / scope decision.
