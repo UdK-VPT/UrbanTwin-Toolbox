@@ -26,3 +26,32 @@ Desktop.ini
 
 # Local legacy reference and temporary working files.
 /example/legacy_energymap_berlin_structure.sql
+
+
+CityGML_Import_Workflow_Versioning.pptx
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Log files
+*.log
+logs/
+
+# Downloaded / exported CityGML and citydb-tool argument files
+temp/
+
+# Python virtual environments
+venv/
+.venv/
+env/
+
+# Environment / secrets
+.env
+*.env
+
+# IDE
+.vscode/
+.idea/
+
+# OS generated files
+.DS_Store
